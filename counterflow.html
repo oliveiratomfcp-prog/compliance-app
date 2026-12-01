@@ -80,6 +80,7 @@
 .cf-modal{background:#fff;border-radius:12px;padding:24px;width:100%;max-width:520px;box-shadow:0 20px 50px rgba(0,20,59,.25)}
 
 @media(max-width:900px){.detail-grid{grid-template-columns:1fr}}
+.cf-piece-na-on .cf-piece-label { text-decoration: line-through; color: var(--text-muted); }
 </style>
 </head>
 <body>
@@ -491,6 +492,8 @@ function parseBroker(item) {
     statutValidationKYC  : f.StatutValidationKYC || '',
     dateExpirationPending: f.DateExpirationKYC_Pending || '',
     piecesDossierPending : asArray(f.PiecesDossier_Pending),
+    piecesNA      : asArray(f.PiecesNonApplicables),
+    piecesNAPending : asArray(f.PiecesNonApplicables_Pending),
     kycPending    : f.KYC_Pending || '',
     niveauRisquePending: f.NiveauRisque_Pending || '',
     demandeParEmail: f.DemandeParEmail || '',
@@ -636,7 +639,7 @@ function esc(s) {
 
 // Statuts calculés, jamais stockés, toujours recalculés à l'affichage.
 function hasPendingProposal(b) {
-  return !!(b.dateExpirationPending || b.kycPending || (b.piecesDossierPending || []).length || b.niveauRisquePending);
+  return !!(b.dateExpirationPending || b.kycPending || (b.piecesDossierPending || []).length || (b.piecesNAPending || []).length || b.niveauRisquePending);
 }
 
 // Contrepartie créée mais jamais validée par la compliance. Nouveau circuit : la
@@ -720,9 +723,9 @@ const RISQUE_CLASS = { 'Faible':'bdg-risque-faible', 'Moyen':'bdg-risque-moyen',
 function dossierAffiche(b) {
   if (estJamaisValidee(b) && hasPendingProposal(b)) {
     return { proposition: true, niveauRisque: b.niveauRisquePending || b.niveauRisque, piecesDossier: b.piecesDossierPending,
-             dateExpiration: b.dateExpirationPending, kycLink: b.kycPending };
+             piecesNA: b.piecesNAPending, dateExpiration: b.dateExpirationPending, kycLink: b.kycPending };
   }
-  return { proposition: false, niveauRisque: b.niveauRisque, piecesDossier: b.piecesDossier, dateExpiration: b.dateExpiration, kycLink: b.kycLink };
+  return { proposition: false, niveauRisque: b.niveauRisque, piecesDossier: b.piecesDossier, piecesNA: b.piecesNA, dateExpiration: b.dateExpiration, kycLink: b.kycLink };
 }
 
 function countPiecesDossier(broker) {
@@ -740,12 +743,12 @@ function needsBlinking(broker) {
 
 // Le badge dossier (ex. "10/13") reste purement informatif : nombre de pièces
 // cochées sur le total attendu pour le niveau de risque de la contrepartie.
+// Le badge dossier dit seulement s'il manque des pièces : une pièce marquée non applicable
+// n'est pas manquante (toutes les pièces ne sont pas nécessaires pour chaque contrepartie).
 function dossierBadge(broker) {
   const d = dossierAffiche(broker);
-  const n = countPiecesDossier(d);
-  const total = getPiecesRequisesPourRisque(d.niveauRisque).length;
-  const cls = n === total ? 'bdg-a-jour' : n >= 6 ? 'bdg-bientot' : 'bdg-expire';
-  return bdg(`${n}/${total}`, cls);
+  const n = piecesManquantes(d.niveauRisque, d.piecesDossier, d.piecesNA).length;
+  return n === 0 ? bdg('Complet', 'bdg-a-jour') : bdg(`${n} pièce${n > 1 ? 's' : ''} manquante${n > 1 ? 's' : ''}`, 'bdg-bientot');
 }
 
 function classesActifLabel(b) {
@@ -774,11 +777,16 @@ function addHistorique(fields, fresh, action, detail) {
   fields.HistoriqueKYC = JSON.stringify(histo);
 }
 
-function resumeDossier(risque, lien, dateExp, pieces) {
+function resumeDossier(risque, lien, dateExp, pieces, piecesNA) {
   const parts = [];
   if (risque) parts.push(`risque ${risque}`);
   if (dateExp) parts.push(`expiration ${formatDate(dateExp)}`);
-  parts.push(`${(pieces || []).length} pièce(s)`);
+  parts.push(`${(pieces || []).length} pièce(s) fournie(s)`);
+  if ((piecesNA || []).length) parts.push(`${piecesNA.length} non applicable(s)`);
+  if (risque) {
+    const m = piecesManquantes(risque, pieces, piecesNA).length;
+    parts.push(m ? `${m} manquante(s)` : 'dossier complet');
+  }
   if (lien) parts.push(`lien ${lien}`);
   return parts.join(', ');
 }
@@ -874,11 +882,10 @@ function renderListe() {
       <td>${d.niveauRisque ? bdg(d.niveauRisque, RISQUE_CLASS[d.niveauRisque]||'bdg-risque-moyen') : '<span class="td-muted">—</span>'}</td>
       <td class="td-muted">${esc(classesActifLabel(b))}</td>
       <td class="td-muted">${formatDate(d.dateExpiration)}${d.proposition && d.dateExpiration ? ' <span style="opacity:.7">(proposée)</span>' : ''}</td>
-      <td>${dossierBadge(b)}</td>
       <td>${bdg(st, STATUS_CLASS[st])} ${echeanceSecondaire(b)}</td>
       <td>${demandeBadge(b) || '<span class="td-muted">—</span>'}</td>
     </tr>`;
-  }).join('') || `<tr><td colspan="8" style="padding:24px;text-align:center;color:var(--text-secondary)">Aucune contrepartie dans cette catégorie</td></tr>`;
+  }).join('') || `<tr><td colspan="7" style="padding:24px;text-align:center;color:var(--text-secondary)">Aucune contrepartie dans cette catégorie</td></tr>`;
 
   const lienSigne = counterflowConfig?.lienListeSignee || '';
   const signedBtnLabel = `${svgIcon('<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>')}
@@ -949,7 +956,6 @@ function renderListe() {
           <th style="width:100px">Risque</th>
           <th style="min-width:140px">Classe(s) d'actif</th>
           <th style="width:120px">Expiration KYC</th>
-          <th style="width:75px">Dossier</th>
           <th style="width:115px">Validité KYC</th>
           <th style="width:160px">Demande</th>
         </tr></thead>
@@ -992,33 +998,39 @@ function openDetail(spId) {
     ? `<div style="margin-top:4px;font-size:12px;font-weight:600;color:#DC2626">${blinkReasons.map(esc).join(' · ')}</div>`
     : '';
   const piecesRequises = getPiecesRequisesPourRisque(affiche.niveauRisque);
-  const nbPieces = countPiecesDossier(affiche);
+  const manquantes = piecesManquantes(affiche.niveauRisque, affiche.piecesDossier, affiche.piecesNA);
 
   const piecesChecklist = piecesRequises.map(p => {
     const ok = (affiche.piecesDossier || []).includes(p);
+    const na = !ok && (affiche.piecesNA || []).includes(p);
     return `<div style="display:flex;align-items:flex-start;gap:8px;padding:5px 0;font-size:12.5px;border-bottom:1px solid var(--row-sep)">
-      <span style="flex-shrink:0;font-size:14px;line-height:1.3;${ok?'color:#15803D':'color:#9CA3AF'}">${ok?'☑':'☐'}</span>
-      <span style="${ok?'color:#374151':'color:var(--text-muted)'}">${esc(p)}</span>
+      <span style="flex-shrink:0;font-size:14px;line-height:1.3;${ok?'color:#15803D':'color:#9CA3AF'}">${ok?'☑':na?'·':'☐'}</span>
+      <span style="flex:1;${ok?'color:#374151':na?'color:var(--text-muted);text-decoration:line-through':'color:var(--text-muted)'}">${esc(p)}</span>
+      ${na ? '<span style="flex-shrink:0;font-size:11px;font-weight:600;color:var(--text-muted)">Non applicable</span>' : ''}
     </div>`;
   }).join('');
 
   // Bloc "Validation compliance" (compliance uniquement, demande en attente)
   const hasPending = hasPendingProposal(b);
-  const dossierPanel = (titre, titreColor, risque, dateExpVal, kycVal, piecesVal) => `
+  const dossierPanel = (titre, titreColor, risque, dateExpVal, kycVal, piecesVal, naVal) => `
     <div>
       <div style="font-size:11px;font-weight:700;color:${titreColor};text-transform:uppercase;margin-bottom:6px">${titre}</div>
       <div style="font-size:12.5px;color:#374151;margin-bottom:6px"><strong style="color:var(--navy)">Niveau de risque :</strong> ${esc(risque || '—')}</div>
       <div style="font-size:12.5px;color:#374151;margin-bottom:6px"><strong style="color:var(--navy)">Expiration :</strong> ${formatDate(dateExpVal)}</div>
       <div style="font-size:12.5px;color:#374151;margin-bottom:6px"><strong style="color:var(--navy)">Dossier KYC :</strong> ${renderLienCliquable(kycVal, 'Ouvrir →', 'Aucun lien')}</div>
-      <div style="font-size:12.5px;color:#374151;margin-bottom:4px"><strong style="color:var(--navy)">Pièces (${(piecesVal||[]).length}/${getPiecesRequisesPourRisque(risque).length}) :</strong></div>
+      <div style="font-size:12.5px;color:#374151;margin-bottom:4px"><strong style="color:var(--navy)">Pièces fournies :</strong></div>
       <ul style="margin:0 0 0 18px;padding:0;font-size:12px;color:var(--text-secondary)">
         ${(piecesVal||[]).map(p => `<li>${esc(p)}</li>`).join('') || '<li>Aucune</li>'}
       </ul>
+      ${(naVal||[]).length ? `<div style="font-size:12.5px;color:#374151;margin:6px 0 4px"><strong style="color:var(--navy)">Non applicables :</strong></div>
+      <ul style="margin:0 0 0 18px;padding:0;font-size:12px;color:var(--text-muted)">${naVal.map(p => `<li>${esc(p)}</li>`).join('')}</ul>` : ''}
+      ${(() => { const m = piecesManquantes(risque, piecesVal, naVal); return m.length ? `<div style="font-size:12.5px;color:#92400E;margin:6px 0 4px"><strong>Manquantes :</strong></div>
+      <ul style="margin:0 0 0 18px;padding:0;font-size:12px;color:#92400E">${m.map(p => `<li>${esc(p)}</li>`).join('')}</ul>` : ''; })()}
     </div>`;
   const proposePanel = hasPending
     ? dossierPanel(jamaisValidee ? 'Dossier proposé (nouvelle contrepartie)' : 'Nouveau dossier proposé', '#2563EB',
-        b.niveauRisquePending || b.niveauRisque, b.dateExpirationPending, b.kycPending, b.piecesDossierPending)
-    : dossierPanel('Dossier proposé (nouvelle contrepartie)', '#2563EB', b.niveauRisque, b.dateExpiration, b.kycLink, b.piecesDossier);
+        b.niveauRisquePending || b.niveauRisque, b.dateExpirationPending, b.kycPending, b.piecesDossierPending, b.piecesNAPending)
+    : dossierPanel('Dossier proposé (nouvelle contrepartie)', '#2563EB', b.niveauRisque, b.dateExpiration, b.kycLink, b.piecesDossier, b.piecesNA);
   const auteur = estAuteurDeLaDemande(b);
   const validationBlockHtml = (isCPL && demande === 'en attente') ? `
     <div class="form-card validation-card" style="margin-bottom:14px">
@@ -1032,7 +1044,7 @@ function openDetail(spId) {
       ${jamaisValidee
         ? `<div class="validation-compare" style="grid-template-columns:1fr">${proposePanel}</div>`
         : `<div class="validation-compare">
-             ${dossierPanel('Dossier actuel (validé)', 'var(--text-muted)', b.niveauRisque, b.dateExpiration, b.kycLink, b.piecesDossier)}
+             ${dossierPanel('Dossier actuel (validé)', 'var(--text-muted)', b.niveauRisque, b.dateExpiration, b.kycLink, b.piecesDossier, b.piecesNA)}
              ${proposePanel}
            </div>`}
       ${auteur ? `<p style="font-size:12px;color:#92400E;background:#FFFBEB;border:1px solid #FDE68A;border-radius:6px;padding:8px 12px;margin-top:14px">
@@ -1138,7 +1150,7 @@ function openDetail(spId) {
             <div style="font-size:11px;font-weight:700;color:var(--text-secondary);letter-spacing:.07em;text-transform:uppercase">Pièces du dossier${affiche.proposition ? ' (proposé)' : ''}</div>
             ${dossierBadge(b)}
           </div>
-          <p style="font-size:12px;color:var(--text-secondary);margin-bottom:8px">${nbPieces}/${piecesRequises.length} pièces réunies</p>
+          <p style="font-size:12px;color:var(--text-secondary);margin-bottom:8px">${manquantes.length ? `Pièce${manquantes.length > 1 ? 's' : ''} manquante${manquantes.length > 1 ? 's' : ''} : ${manquantes.length}` : 'Toutes les pièces requises sont fournies ou non applicables.'}</p>
           ${piecesChecklist}
         </div>
 
@@ -1240,28 +1252,60 @@ async function submitCommentaire() {
 // permet à chaque case de savoir quel formulaire mettre à jour (commentaire
 // obligatoire) au moment où elle est (dé)cochée.
 // checkedList : libellés déjà enregistrés, pour pré-cocher en édition.
-function piecesDossierFormSection(viewId, containerId, niveauRisque, checkedList) {
+function piecesDossierFormSection(viewId, containerId, niveauRisque, checkedList, naList) {
   return `
     <div class="form-group full-width">
       <label class="form-label">Pièces du dossier</label>
-      <div id="${containerId}">${piecesChecklistInnerHtml(viewId, niveauRisque, checkedList)}</div>
+      ${naDisponible() ? `<p style="font-size:11.5px;color:var(--text-secondary);margin:-2px 0 6px">Cochez les pièces fournies. Pour une pièce qui ne s'applique pas à cette contrepartie, cochez « N/A » : elle ne compte pas comme manquante.</p>` : ''}
+      <div id="${containerId}">${piecesChecklistInnerHtml(viewId, niveauRisque, checkedList, naList)}</div>
     </div>`;
+}
+
+// Case « Non applicable » par pièce : disponible seulement si les colonnes existent dans la
+// liste Brokers (PiecesNonApplicables et PiecesNonApplicables_Pending, mêmes choix que
+// PiecesDossier).
+function naDisponible() {
+  return hasColumn('PiecesNonApplicables') && hasColumn('PiecesNonApplicables_Pending');
+}
+
+// Pièces requises pour ce niveau de risque ni fournies ni marquées non applicables
+function piecesManquantes(niveauRisque, fournies, nonApplicables) {
+  const f = new Set(fournies || []);
+  const na = new Set(nonApplicables || []);
+  return getPiecesRequisesPourRisque(niveauRisque).filter(p => !f.has(p) && !na.has(p));
+}
+
+// Une pièce ne peut pas être à la fois fournie et non applicable : cocher l'une décoche l'autre.
+function onPieceToggle(viewId, input) {
+  const row = input.closest('.cf-piece-row');
+  if (input.checked && row) {
+    const other = row.querySelector(input.classList.contains('cf-piece') ? '.cf-piece-na' : '.cf-piece');
+    if (other) other.checked = false;
+  }
+  if (row) row.classList.toggle('cf-piece-na-on', !!row.querySelector('.cf-piece-na:checked'));
+  updateCommentaireRequirement(viewId);
 }
 
 // Contenu de la checklist pour un niveau de risque donné. Si aucun niveau de
 // risque n'est encore choisi, aucune checklist n'est affichée : on invite
 // l'utilisateur à choisir le niveau de risque d'abord.
-function piecesChecklistInnerHtml(viewId, niveauRisque, checkedList) {
+function piecesChecklistInnerHtml(viewId, niveauRisque, checkedList, naList) {
   if (!niveauRisque) {
     return `<p style="font-size:12.5px;color:var(--text-muted);font-style:italic;padding:4px 0">Choisissez d'abord le niveau de risque pour afficher les pièces attendues.</p>`;
   }
   const checked = new Set(checkedList || []);
+  const na = new Set(naDisponible() ? (naList || []) : []);
   return `<div style="display:flex;flex-direction:column;gap:2px">
     ${getPiecesRequisesPourRisque(niveauRisque).map(p => `
-      <label style="display:flex;align-items:flex-start;gap:8px;font-size:12.5px;color:var(--text-secondary);cursor:pointer;padding:4px 0;font-weight:500">
-        <input type="checkbox" class="cf-piece" value="${esc(p)}" ${checked.has(p)?'checked':''} onchange="updateCommentaireRequirement('${viewId}')" style="width:15px;height:15px;flex-shrink:0;margin-top:1px">
-        <span>${esc(p)}</span>
-      </label>`).join('')}
+      <div class="cf-piece-row ${na.has(p) ? 'cf-piece-na-on' : ''}" style="display:flex;align-items:flex-start;gap:8px;padding:4px 0;border-bottom:1px solid var(--row-sep)">
+        <label style="flex:1;display:flex;align-items:flex-start;gap:8px;font-size:12.5px;color:var(--text-secondary);cursor:pointer;font-weight:500">
+          <input type="checkbox" class="cf-piece" value="${esc(p)}" ${checked.has(p) && !na.has(p) ?'checked':''} onchange="onPieceToggle('${viewId}', this)" style="width:15px;height:15px;flex-shrink:0;margin-top:1px">
+          <span class="cf-piece-label">${esc(p)}</span>
+        </label>
+        ${naDisponible() ? `<label title="Pièce non applicable à cette contrepartie" style="flex-shrink:0;display:flex;align-items:center;gap:4px;font-size:11.5px;color:var(--text-muted);cursor:pointer;font-weight:600">
+          <input type="checkbox" class="cf-piece-na" value="${esc(p)}" ${na.has(p)?'checked':''} onchange="onPieceToggle('${viewId}', this)" style="width:14px;height:14px">N/A
+        </label>` : ''}
+      </div>`).join('')}
   </div>`;
 }
 
@@ -1271,9 +1315,9 @@ function piecesChecklistInnerHtml(viewId, niveauRisque, checkedList) {
 // donc pas perdues lors du changement de niveau de risque). Le changement de
 // niveau de risque modifie aussi le total de pièces attendues : on recalcule donc
 // systématiquement le caractère obligatoire du commentaire dans la foulée.
-function refreshPiecesChecklist(viewId, containerId, niveauRisque, checkedList) {
+function refreshPiecesChecklist(viewId, containerId, niveauRisque, checkedList, naList) {
   const el = document.getElementById(containerId);
-  if (el) el.innerHTML = piecesChecklistInnerHtml(viewId, niveauRisque, checkedList);
+  if (el) el.innerHTML = piecesChecklistInnerHtml(viewId, niveauRisque, checkedList, naList);
   updateCommentaireRequirement(viewId);
 }
 
@@ -1281,6 +1325,10 @@ function refreshPiecesChecklist(viewId, containerId, niveauRisque, checkedList) 
 // navigation, un sélecteur global ramasserait les cases de l'autre formulaire.
 function selectedPiecesDossier(viewId) {
   return Array.from(document.querySelectorAll(`#${viewId} .cf-piece:checked`)).map(c => c.value);
+}
+
+function selectedPiecesNA(viewId) {
+  return Array.from(document.querySelectorAll(`#${viewId} .cf-piece-na:checked`)).map(c => c.value);
 }
 
 // ── Commentaire obligatoire si dossier incomplet ────────────────────────────
@@ -1295,7 +1343,7 @@ function commentaireFormSection(viewId, fieldId, initialValue) {
       <textarea id="${fieldId}" class="form-input form-textarea" style="width:100%;min-height:90px"
         placeholder="Contexte, pièces manquantes, dérogation temporaire...">${esc(initialValue || '')}</textarea>
       <p id="${fieldId}-help" class="hidden" style="font-size:11.5px;color:#DC2626;margin-top:5px;font-weight:500">
-        Dossier incomplet : merci de préciser les pièces manquantes ou le contexte.
+        Dossier incomplet : merci de préciser les pièces manquantes ou le contexte${naDisponible() ? ' (une pièce qui ne s\'applique pas se coche « N/A »)' : ''}.
       </p>
     </div>`;
 }
@@ -1313,7 +1361,7 @@ function commentaireFieldIdFor(viewId) {
 function commentaireRequisPour(viewId) {
   const niveauRisque = viewId === 'view-nouvelle' ? nouvelleRisqueSel : majKycRisqueSel;
   if (!niveauRisque) return false;
-  return selectedPiecesDossier(viewId).length < getPiecesRequisesPourRisque(niveauRisque).length;
+  return piecesManquantes(niveauRisque, selectedPiecesDossier(viewId), selectedPiecesNA(viewId)).length > 0;
 }
 
 // Met à jour l'indicateur visuel (astérisque rouge + texte d'aide) dès que le
@@ -1344,6 +1392,7 @@ function goMajKYC() {
   const lienInitial = reprise ? (b.kycPending || b.kycLink) : b.kycLink;
   const dateInitiale = reprise && b.dateExpirationPending ? String(b.dateExpirationPending).slice(0, 10) : '';
   const piecesInitiales = reprise ? b.piecesDossierPending : b.piecesDossier;
+  const naInitiales = reprise ? b.piecesNAPending : b.piecesNA;
   document.getElementById('view-maj-kyc').innerHTML = `
     <button class="back-btn" onclick="openDetail(selectedBroker.spId)">${svgIcon('<polyline points="15 18 9 12 15 6"/>')}Retour à la fiche</button>
     <div style="max-width:600px">
@@ -1372,7 +1421,7 @@ function goMajKYC() {
             <label class="form-label">Nouvelle date d'expiration *</label>
             <input type="date" id="kyc-date-exp" class="form-input" value="${esc(dateInitiale)}">
           </div>
-          ${piecesDossierFormSection('view-maj-kyc', 'majkyc-pieces-checklist', majKycRisqueSel, piecesInitiales)}
+          ${piecesDossierFormSection('view-maj-kyc', 'majkyc-pieces-checklist', majKycRisqueSel, piecesInitiales, naInitiales)}
           ${commentaireFormSection('view-maj-kyc', 'kyc-commentaire', b.commentaire)}
         </div>
         <div class="form-actions">
@@ -1390,9 +1439,10 @@ function goMajKYC() {
 
 function setMajKycRisque(r) {
   const dejaCochees = selectedPiecesDossier('view-maj-kyc');
+  const dejaNA = selectedPiecesNA('view-maj-kyc');
   majKycRisqueSel = r;
   document.querySelectorAll('#view-maj-kyc .prio-row .prio-btn').forEach(btn => btn.classList.toggle('sel', btn.textContent.trim() === r));
-  refreshPiecesChecklist('view-maj-kyc', 'majkyc-pieces-checklist', majKycRisqueSel, dejaCochees);
+  refreshPiecesChecklist('view-maj-kyc', 'majkyc-pieces-checklist', majKycRisqueSel, dejaCochees, dejaNA);
 }
 
 async function submitMajKYC() {
@@ -1402,10 +1452,11 @@ async function submitMajKYC() {
   const dateExp = document.querySelector('#view-maj-kyc #kyc-date-exp').value;
   const commentaireVal = document.querySelector('#view-maj-kyc #kyc-commentaire').value.trim();
   const piecesCochees = selectedPiecesDossier('view-maj-kyc');
+  const piecesNA = selectedPiecesNA('view-maj-kyc');
   if (!majKycRisqueSel) { showToast('Le niveau de risque est obligatoire.', 'error'); return; }
   if (!lien || !dateExp) { showToast('Le lien KYC et la date d\'expiration sont obligatoires.', 'error'); return; }
   if (!validateExternalLink(lien, 'Lien KYC')) return;
-  if (piecesCochees.length < getPiecesRequisesPourRisque(majKycRisqueSel).length && !commentaireVal) {
+  if (piecesManquantes(majKycRisqueSel, piecesCochees, piecesNA).length && !commentaireVal) {
     showToast('Dossier incomplet : un commentaire expliquant les pièces manquantes est obligatoire.', 'error');
     return;
   }
@@ -1437,6 +1488,10 @@ async function submitMajKYC() {
       fields['PiecesDossier_Pending@odata.type'] = 'Collection(Edm.String)';
       fields.PiecesDossier_Pending = piecesCochees;
     }
+    if (naDisponible()) {
+      fields['PiecesNonApplicables_Pending@odata.type'] = 'Collection(Edm.String)';
+      fields.PiecesNonApplicables_Pending = piecesNA;
+    }
     if (hasColumn('StatutValidationKYC')) fields.StatutValidationKYC = 'En attente de validation';
     if (hasColumn('DemandeParEmail')) fields.DemandeParEmail = currentUser.email;
     if (hasColumn('DateDemande')) fields.DateDemande = new Date().toISOString();
@@ -1445,13 +1500,13 @@ async function submitMajKYC() {
     fields.commentaire = commentaireVal; // nom interne SharePoint en minuscules
     const resoumission = ['complément demandé', 'rejetée'].includes(computeDemande(fresh));
     addHistorique(fields, fresh, resoumission ? 'Demande corrigée et resoumise' : 'Demande de mise à jour du KYC',
-      resumeDossier(majKycRisqueSel, lien, dateExp, piecesCochees)
+      resumeDossier(majKycRisqueSel, lien, dateExp, piecesCochees, piecesNA)
       + (commentaireVal && commentaireVal !== fresh.commentaire ? `\nCommentaire : ${commentaireVal}` : ''));
 
     await graphPatch(`/sites/${spSiteId}/lists/${spListBrokersId}/items/${selectedBroker.spId}/fields`, fields);
     envoyerNotification(CPL_MAIL, `[CounterFlow] KYC à valider : ${fresh.nom}`, [
       `<strong>${esc(currentUser.name)}</strong> a ${resoumission ? 'corrigé et resoumis' : 'soumis'} une mise à jour du KYC de <strong>${esc(fresh.nom)}</strong>.`,
-      esc(resumeDossier(majKycRisqueSel, '', dateExp, piecesCochees)) + '.'
+      esc(resumeDossier(majKycRisqueSel, '', dateExp, piecesCochees, piecesNA)) + '.'
     ], fresh);
     showToast(`Demande de mise à jour du KYC de ${esc(selectedBroker.nom)} envoyée à la validation compliance.`, 'success');
     await loadBrokers();
@@ -1479,6 +1534,10 @@ function appliquerDossierPendingAuxChampsPrincipaux(fields, b) {
     fields['PiecesDossier@odata.type'] = 'Collection(Edm.String)';
     fields.PiecesDossier = b.piecesDossierPending || [];
   }
+  if (naDisponible()) {
+    fields['PiecesNonApplicables@odata.type'] = 'Collection(Edm.String)';
+    fields.PiecesNonApplicables = b.piecesNAPending || [];
+  }
   if (b.niveauRisquePending && hasColumn('NiveauRisque')) fields.NiveauRisque = b.niveauRisquePending;
   if (hasColumn('DernierKYCPar')) fields.DernierKYCPar = b.demandeParEmail || currentUser.name;
   if (hasColumn('DateDernierKYC')) fields.DateDernierKYC = new Date().toISOString();
@@ -1491,6 +1550,10 @@ function viderChampsPending(fields) {
   if (hasColumn('PiecesDossier_Pending')) {
     fields['PiecesDossier_Pending@odata.type'] = 'Collection(Edm.String)';
     fields.PiecesDossier_Pending = [];
+  }
+  if (naDisponible()) {
+    fields['PiecesNonApplicables_Pending@odata.type'] = 'Collection(Edm.String)';
+    fields.PiecesNonApplicables_Pending = [];
   }
   if (hasColumn('KYC_Pending')) fields.KYC_Pending = '';
   if (hasColumn('NiveauRisque_Pending')) fields.NiveauRisque_Pending = '';
@@ -1524,7 +1587,7 @@ async function validerKYCPending() {
     viderChampsPending(fields);
     const jamaisValidee = estJamaisValidee(fresh);
     addHistorique(fields, fresh, jamaisValidee ? 'Création validée' : 'Mise à jour du KYC validée',
-      hasPendingProposal(fresh) ? resumeDossier(fresh.niveauRisquePending || fresh.niveauRisque, fresh.kycPending, fresh.dateExpirationPending, fresh.piecesDossierPending) : '');
+      hasPendingProposal(fresh) ? resumeDossier(fresh.niveauRisquePending || fresh.niveauRisque, fresh.kycPending, fresh.dateExpirationPending, fresh.piecesDossierPending, fresh.piecesNAPending) : '');
 
     await graphPatch(`/sites/${spSiteId}/lists/${spListBrokersId}/items/${b.spId}/fields`, fields);
     envoyerNotification(demandeurANotifier(fresh), `[CounterFlow] KYC validé : ${fresh.nom}`, [
@@ -1601,6 +1664,12 @@ async function confirmDecision(kind) {
       if (hasColumn('PiecesDossier_Pending')) {
         fields['PiecesDossier_Pending@odata.type'] = 'Collection(Edm.String)';
         fields.PiecesDossier_Pending = fresh.piecesDossier || [];
+      }
+      if (naDisponible()) {
+        fields['PiecesNonApplicables_Pending@odata.type'] = 'Collection(Edm.String)';
+        fields.PiecesNonApplicables_Pending = fresh.piecesNA || [];
+        fields['PiecesNonApplicables@odata.type'] = 'Collection(Edm.String)';
+        fields.PiecesNonApplicables = [];
       }
       if (hasColumn('NiveauRisque_Pending')) fields.NiveauRisque_Pending = fresh.niveauRisque || '';
       if (hasColumn('KYC')) fields.KYC = '';
@@ -1729,7 +1798,7 @@ async function ecrireStatutManuel(nouveauStatut) {
 async function validerDossierExistant() {
   if (!isCPL || !selectedBroker) return;
   const b = selectedBroker;
-  if (!confirm(`Valider le dossier actuel de ${b.nom} ?\n\nRisque ${b.niveauRisque || 'non renseigné'}, expiration ${formatDate(b.dateExpiration)}, ${countPiecesDossier(b)}/${getPiecesRequisesPourRisque(b.niveauRisque).length} pièces.\nLe dossier n'est pas modifié : seule sa validation est enregistrée.`)) return;
+  if (!confirm(`Valider le dossier actuel de ${b.nom} ?\n\nRisque ${b.niveauRisque || 'non renseigné'}, expiration ${formatDate(b.dateExpiration)}, ${(n => n ? n + ' pièce(s) manquante(s)' : 'dossier complet')(piecesManquantes(b.niveauRisque, b.piecesDossier, b.piecesNA).length)}.\nLe dossier n'est pas modifié : seule sa validation est enregistrée.`)) return;
   try {
     const fresh = await fetchBroker(b.spId);
     if (dossierOfficielValide(fresh)) throw new Error('ce dossier est déjà validé, rechargez la fiche');
@@ -1740,7 +1809,7 @@ async function validerDossierExistant() {
     if (hasColumn('DateValidation')) fields.DateValidation = new Date().toISOString();
     if (hasColumn('MotifRejet')) fields.MotifRejet = '';
     addHistorique(fields, fresh, 'Dossier existant validé',
-      resumeDossier(fresh.niveauRisque, fresh.kycLink, fresh.dateExpiration, fresh.piecesDossier));
+      resumeDossier(fresh.niveauRisque, fresh.kycLink, fresh.dateExpiration, fresh.piecesDossier, fresh.piecesNA));
     await graphPatch(`/sites/${spSiteId}/lists/${spListBrokersId}/items/${b.spId}/fields`, fields);
     showToast(`Dossier de ${esc(b.nom)} validé.`, 'success');
     await loadBrokers();
@@ -1842,10 +1911,11 @@ function goNouvelle() {
 
 function setNouvelleRisque(r, btn) {
   const dejaCochees = selectedPiecesDossier('view-nouvelle');
+  const dejaNA = selectedPiecesNA('view-nouvelle');
   nouvelleRisqueSel = r;
   document.querySelectorAll('#view-nouvelle .prio-row .prio-btn').forEach(b => b.classList.remove('sel'));
   btn.classList.add('sel');
-  refreshPiecesChecklist('view-nouvelle', 'nouvelle-pieces-checklist', nouvelleRisqueSel, dejaCochees);
+  refreshPiecesChecklist('view-nouvelle', 'nouvelle-pieces-checklist', nouvelleRisqueSel, dejaCochees, dejaNA);
 }
 
 function toggleClasseAutre() {
@@ -1862,6 +1932,7 @@ async function submitNouvelle() {
   const dateExp = document.querySelector('#view-nouvelle #cf-date-exp').value;
   const commentaireVal = document.querySelector('#view-nouvelle #cf-commentaire').value.trim();
   const piecesCochees = selectedPiecesDossier('view-nouvelle');
+  const piecesNA = selectedPiecesNA('view-nouvelle');
 
   if (!nom || !equipes.length || !classes.length) {
     showToast('Le nom, au moins une équipe et au moins une classe d\'actif sont obligatoires.', 'error');
@@ -1873,7 +1944,7 @@ async function submitNouvelle() {
   }
   // Dossier incomplet pour le niveau de risque choisi : le commentaire devient
   // obligatoire (contexte des pièces manquantes).
-  if (piecesCochees.length < getPiecesRequisesPourRisque(nouvelleRisqueSel).length && !commentaireVal) {
+  if (piecesManquantes(nouvelleRisqueSel, piecesCochees, piecesNA).length && !commentaireVal) {
     showToast('Dossier incomplet : un commentaire expliquant les pièces manquantes est obligatoire.', 'error');
     return;
   }
@@ -1915,6 +1986,10 @@ async function submitNouvelle() {
       fields.DateExpirationKYC_Pending = dateExp ? new Date(dateExp).toISOString() : null;
       fields['PiecesDossier_Pending@odata.type'] = 'Collection(Edm.String)';
       fields.PiecesDossier_Pending = piecesCochees;
+      if (naDisponible()) {
+        fields['PiecesNonApplicables_Pending@odata.type'] = 'Collection(Edm.String)';
+        fields.PiecesNonApplicables_Pending = piecesNA;
+      }
     } else {
       console.warn('Colonnes *_Pending absentes : la création est écrite dans le dossier officiel.');
       fields.NiveauRisque = nouvelleRisqueSel;
@@ -1931,14 +2006,14 @@ async function submitNouvelle() {
     if (hasColumn('DemandeParEmail')) fields.DemandeParEmail = currentUser.email;
     if (hasColumn('DateDemande')) fields.DateDemande = new Date().toISOString();
     addHistorique(fields, { historique: [] }, 'Création proposée',
-      `Équipe(s) : ${equipes.join(', ')} ; ` + resumeDossier(nouvelleRisqueSel, kycLien, dateExp, piecesCochees)
+      `Équipe(s) : ${equipes.join(', ')} ; ` + resumeDossier(nouvelleRisqueSel, kycLien, dateExp, piecesCochees, piecesNA)
       + (commentaireVal ? `\nCommentaire : ${commentaireVal}` : ''));
 
     const created = await graphPost(`/sites/${spSiteId}/lists/${spListBrokersId}/items`, { fields });
     if (created && created.id) {
       envoyerNotification(CPL_MAIL, `[CounterFlow] Nouvelle contrepartie à valider : ${nom}`, [
         `<strong>${esc(currentUser.name)}</strong> a proposé une nouvelle contrepartie : <strong>${esc(nom)}</strong> (${esc(equipes.join(', '))}).`,
-        esc(resumeDossier(nouvelleRisqueSel, '', dateExp, piecesCochees)) + '.'
+        esc(resumeDossier(nouvelleRisqueSel, '', dateExp, piecesCochees, piecesNA)) + '.'
       ], { spId: created.id });
     }
     showToast(`${esc(nom)} ajoutée aux contreparties, en attente de validation compliance.`, 'success');

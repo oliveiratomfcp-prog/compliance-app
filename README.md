@@ -139,6 +139,14 @@ s'affiche dans la colonne Équipe du tableau.
 | `HistoriqueKYC` | Plusieurs lignes de texte (texte brut) | Historique des actions |
 | `Archive` | Oui/Non | Contrepartie archivée (masquée, non relancée) |
 | `StatutValidationKYC` | Choix existant | Ajouter la valeur `Complément demandé` |
+| `PiecesNonApplicables` | Choix multiples, mêmes valeurs que `PiecesDossier` | Pièces non applicables du dossier officiel |
+| `PiecesNonApplicables_Pending` | Choix multiples, mêmes valeurs que `PiecesDossier` | Pièces non applicables proposées, soumises à validation |
+
+- **Pièces non applicables** : chaque pièce peut être cochée « fournie » ou « N/A ». Un dossier est
+  complet quand chaque pièce requise est fournie ou non applicable ; le commentaire n'est obligatoire
+  que s'il reste des pièces manquantes. Le tableau n'affiche plus de compteur de pièces ; la fiche
+  indique « Complet » ou le nombre de pièces manquantes. Sans les deux colonnes, la case « N/A »
+  n'apparaît pas.
 
 Le contrôle du profil Compliance est fait dans le navigateur : la protection réelle repose sur les
 permissions SharePoint de la liste Brokers.
