@@ -81,6 +81,37 @@
 
 @media(max-width:900px){.detail-grid{grid-template-columns:1fr}}
 .cf-piece-na-on .cf-piece-label { text-decoration: line-through; color: var(--text-muted); }
+
+/* Prochaine action, bandeau « Mes actions », frise, échanges */
+.bdg-action-kyc{background:#FEFCE8;color:#A16207;border-color:#FDE68A}
+.bdg-action-cpl{background:#EFF6FF;color:#1D4ED8;border-color:#BFDBFE}
+.mes-actions{border:1px solid #FDE68A;background:#FFFBEB;border-radius:10px;padding:10px 14px;margin-bottom:14px}
+.mes-actions-vide{border-color:var(--border);background:#F8FAFC;font-size:12.5px;color:var(--text-secondary)}
+.mes-actions-titre{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:#92400E;margin-bottom:6px}
+.mes-actions-titre span{font-weight:500}
+.mes-actions-row{display:flex;align-items:center;gap:10px;padding:4px 0;text-decoration:none;font-size:13px;color:#111827;flex-wrap:wrap}
+.mes-actions-row:hover .mes-actions-nom{text-decoration:underline}
+.mes-actions-nom{font-weight:600}
+.frise{display:flex;align-items:center;gap:8px;margin-bottom:14px;flex-wrap:wrap}
+.frise-etape{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-muted);font-weight:600}
+.frise-point{width:22px;height:22px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;border:1.5px solid #CBD5E1;font-size:11px;background:#fff}
+.frise-etape.fait{color:#15803D}
+.frise-etape.fait .frise-point{background:#15803D;border-color:#15803D;color:#fff}
+.frise-etape.actif{color:#1D4ED8}
+.frise-etape.actif .frise-point{border-color:#1D4ED8;background:#EFF6FF}
+.frise-etape.retour{color:#A16207}
+.frise-etape.retour .frise-point{border-color:#A16207;background:#FEFCE8}
+.frise-trait{flex:0 0 28px;height:1.5px;background:#CBD5E1}
+.msg-fil{display:flex;flex-direction:column;gap:8px;max-height:420px;overflow:auto;margin-bottom:10px}
+.msg{background:#F1F5F9;border-radius:10px;padding:8px 12px;max-width:85%;align-self:flex-start}
+.msg-moi{background:#EFF6FF;align-self:flex-end}
+.msg-entete{font-size:11px;color:var(--text-muted);margin-bottom:2px}
+.msg-texte{font-size:13px;color:#1F2937;white-space:pre-wrap;line-height:1.5}
+.msg-evt{font-size:11.5px;color:var(--text-secondary);text-align:center;padding:2px 0}
+.msg-evt-texte{font-style:italic;color:#92400E;margin-top:2px;white-space:pre-wrap}
+.cf-alerte{font-size:12px;color:#92400E;background:#FFFBEB;border:1px solid #FDE68A;border-radius:6px;padding:6px 10px;margin-top:6px}
+.cf-changements{margin:0 0 0 18px;padding:0;font-size:12.5px;color:#1F2937;line-height:1.6}
+.echeance-hint{font-size:11.5px;color:var(--text-secondary);margin-top:5px}
 </style>
 </head>
 <body>
@@ -226,7 +257,7 @@ const CLASSES_ACTIF = ['Actions', 'Obligations', 'Autres'];
 const SEUIL_BIENTOT_JOURS = 60;
 
 // Valeurs exactes de la colonne SharePoint "StatutValidationKYC" (choix). Utilisées
-// par le contrôle de statut manuel (compliance) — voir applyStatutManuel().
+// par les décisions de la compliance (voir confirmDecision()).
 const STATUTS_VALIDATION_KYC = ['Aucune demande', 'En attente de validation', 'Complément demandé', 'Validé', 'Rejeté'];
 const STATUT_COMPLEMENT = 'Complément demandé';
 // Statuts d'une demande ouverte ou close sans validation (la proposition reste en *_Pending)
@@ -280,6 +311,7 @@ let equipeFilter     = 'all';
 let risqueFilter     = 'all';
 let demandeFilter    = 'all';
 let showArchived     = false; // contreparties archivées masquées par défaut
+let searchQuery      = '';    // recherche de la liste, conservée quand les filtres changent
 let selectedBroker   = null;
 let lastLoadedAt     = null;
 
@@ -381,15 +413,42 @@ async function graphPost(path, body, scopes) {
   return (res.status === 204 || res.status === 202) ? null : res.json();
 }
 
-async function graphPatch(path, body) {
+async function graphPatch(path, body, extraHeaders) {
   const t = await getToken(GRAPH_SCOPES_SP);
   const res = await fetch(`https://graph.microsoft.com/v1.0${path}`, {
     method: 'PATCH',
-    headers: { Authorization: `Bearer ${t}`, 'Content-Type': 'application/json' },
+    headers: Object.assign({ Authorization: `Bearer ${t}`, 'Content-Type': 'application/json' }, extraHeaders || {}),
     body: JSON.stringify(body)
   });
-  if (!res.ok) { const e = await res.text(); throw new Error(`Graph PATCH ${path} → ${res.status}: ${e}`); }
+  if (!res.ok) {
+    const e = await res.text();
+    const err = new Error(`Graph PATCH ${path} → ${res.status}: ${e}`);
+    err.status = res.status;
+    throw err;
+  }
   return (res.status === 204 || res.status === 202) ? null : res.json();
+}
+
+// Écriture d'une contrepartie relue juste avant (fresh) : SharePoint refuse l'écriture si la
+// fiche a changé entre-temps (en-tête If-Match), pour qu'une personne n'écrase pas les
+// modifications d'une autre (historique compris). Si l'en-tête est refusé alors que la fiche
+// n'a pas changé, le contrôle est désactivé pour la session et l'écriture est refaite.
+let ifMatchActif = true;
+async function patchBroker(fresh, fields) {
+  const path = `/sites/${spSiteId}/lists/${spListBrokersId}/items/${fresh.spId}/fields`;
+  if (!ifMatchActif || !fresh.etag) return graphPatch(path, fields);
+  try {
+    return await graphPatch(path, fields, { 'If-Match': fresh.etag });
+  } catch (e) {
+    if (e.status !== 412) throw e;
+    const now = await fetchBroker(fresh.spId);
+    if (now.etag && now.etag !== fresh.etag) {
+      throw new Error("la fiche vient d'être modifiée par quelqu'un d'autre : actualisez la page, vérifiez la fiche puis recommencez");
+    }
+    console.warn('If-Match refusé sans modification de la fiche : contrôle désactivé pour cette session.');
+    ifMatchActif = false;
+    return graphPatch(path, fields);
+  }
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -475,6 +534,7 @@ function parseBroker(item) {
   try { historique = f.HistoriqueKYC ? JSON.parse(f.HistoriqueKYC) : []; } catch (e) { historique = []; }
   return {
     spId          : item.id,
+    etag          : item['@odata.etag'] || item.eTag || '',
     nom           : f.Title || '',
     kycLink       : f.KYC || '',
     dateExpiration: f.DateExpirationKYC || '',
@@ -714,6 +774,233 @@ function demandeBadge(b) {
 }
 const RISQUE_CLASS = { 'Faible':'bdg-risque-faible', 'Moyen':'bdg-risque-moyen', 'Élevé':'bdg-risque-eleve' };
 
+// ── Échéance de référence ───────────────────────────────────────────────────
+// Durée de validité de référence du KYC selon le niveau de risque, en années (règle de la
+// Compliance). Sert à proposer l'échéance dans les formulaires et à
+// signaler au validateur une échéance plus lointaine que la règle.
+const DUREE_KYC_ANS = { 'Faible': 5, 'Moyen': 3, 'Élevé': 1 };
+const TOLERANCE_ECHEANCE_JOURS = 31;
+
+function echeanceReference(risque, depuis) {
+  const n = DUREE_KYC_ANS[risque];
+  if (!n) return null;
+  const d = depuis ? new Date(depuis) : new Date();
+  if (isNaN(d)) return null;
+  d.setFullYear(d.getFullYear() + n);
+  return d;
+}
+function dateInput(d) {   // Date -> 'AAAA-MM-JJ' (heure locale), valeur d'un <input type="date">
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+function dureeLabel(risque) { const n = DUREE_KYC_ANS[risque]; return `${n} an${n > 1 ? 's' : ''}`; }
+function ecartEcheance(risque, dateExp, depuis) {
+  const ref = echeanceReference(risque, depuis);
+  if (!ref || !dateExp) return '';
+  const jours = (new Date(dateExp) - ref) / 86400000;
+  return jours > TOLERANCE_ECHEANCE_JOURS
+    ? `Échéance au-delà de la durée de référence (${dureeLabel(risque)} pour un risque ${risque.toLowerCase()}, soit le ${formatDate(ref)}).`
+    : '';
+}
+
+// ── Autorisation : peut-on traiter avec cette contrepartie ? ────────────────
+// Autorisée seulement si le dossier officiel a été validé par la compliance et n'est pas expiré.
+const AUTORISATION_LABEL = { 'autorisée': 'Autorisée', 'à renouveler': 'Autorisée, à renouveler', 'non autorisée': 'Non autorisée', 'archivée': 'Archivée' };
+const AUTORISATION_CLASS = { 'autorisée': 'bdg-a-jour', 'à renouveler': 'bdg-bientot', 'non autorisée': 'bdg-expire', 'archivée': 'bdg-archive' };
+function autorisation(b) {
+  if (b.archive) return 'archivée';
+  if (!dossierOfficielValide(b)) return 'non autorisée';
+  const e = computeEcheance(b);
+  return e === 'expiré' ? 'non autorisée' : e === 'bientôt expiré' ? 'à renouveler' : 'autorisée';
+}
+function autorisationMotif(b) {
+  const a = autorisation(b);
+  if (a === 'non autorisée') {
+    if (!dossierOfficielValide(b)) return estJamaisValidee(b) ? 'Nouvelle contrepartie pas encore validée par la compliance' : 'Dossier jamais validé par la compliance';
+    return daysToExpiration(b) === null ? "Aucune date d'expiration du KYC" : `KYC expiré depuis le ${formatDate(b.dateExpiration)}`;
+  }
+  if (a === 'à renouveler') return `KYC à renouveler avant le ${formatDate(b.dateExpiration)}`;
+  return '';
+}
+function autorisationBadge(b) {
+  const a = autorisation(b);
+  const motif = autorisationMotif(b);
+  return `<span class="bdg ${AUTORISATION_CLASS[a]}"${motif ? ` title="${esc(motif)}"` : ''}>${AUTORISATION_LABEL[a]}</span>`;
+}
+
+function joursDepuis(d) {
+  if (!d) return null;
+  const t = new Date(d).getTime();
+  return isNaN(t) ? null : Math.max(0, Math.floor((Date.now() - t) / 86400000));
+}
+
+// ── Prochaine action : qui doit agir, pour faire quoi ───────────────────────
+// qui : 'kyc' (équipe qui renseigne le dossier) ou 'cpl' (compliance) ; ordre : urgence.
+function prochaineAction(b) {
+  if (b.archive) return null;
+  const d = computeDemande(b);
+  if (d === 'en attente') {
+    return { qui: 'cpl', ordre: 0, age: joursDepuis(b.dateDemande),
+             label: estJamaisValidee(b) ? 'valider la nouvelle contrepartie' : 'valider la mise à jour du KYC' };
+  }
+  if (d === 'complément demandé') return { qui: 'kyc', ordre: 0, label: 'apporter le complément demandé' };
+  if (d === 'rejetée' && hasPendingProposal(b)) return { qui: 'kyc', ordre: 1, label: 'corriger et resoumettre la demande' };
+  if (!dossierOfficielValide(b)) return estJamaisValidee(b) ? null : { qui: 'cpl', ordre: 1, label: 'valider le dossier actuel' };
+  const e = computeEcheance(b);
+  const days = daysToExpiration(b);
+  if (e === 'expiré') return { qui: 'kyc', ordre: 1, label: days === null ? "renseigner la date d'expiration du KYC" : 'renouveler le KYC (expiré)' };
+  if (e === 'bientôt expiré') return { qui: 'kyc', ordre: 2, label: `renouveler le KYC (expire dans ${days} j)` };
+  return null;
+}
+const QUI_LABEL = { kyc: 'Équipe KYC', cpl: 'Compliance' };
+function actionTexte(a) {
+  return `${QUI_LABEL[a.qui]} : ${a.label}${a.qui === 'cpl' && a.age != null ? ` · depuis ${a.age} j` : ''}`;
+}
+function actionBadge(a) {
+  if (!a) return '<span class="td-muted">—</span>';
+  return `<span class="bdg ${a.qui === 'cpl' ? 'bdg-action-cpl' : 'bdg-action-kyc'}" style="white-space:normal">${esc(actionTexte(a))}</span>`;
+}
+
+// Contreparties suivies par l'utilisateur : il a soumis la demande en cours, le dernier KYC
+// validé ou une demande passée (les décisions de la compliance ne comptent pas).
+const ACTIONS_DEMANDEUR = ['Création proposée', 'Demande de mise à jour du KYC', 'Demande corrigée et resoumise'];
+function suitLaContrepartie(b) {
+  const me = (currentUser.email || '').toLowerCase();
+  if (!me) return false;
+  if ((b.demandeParEmail || '').toLowerCase() === me || (b.dernierKYCPar || '').toLowerCase() === me) return true;
+  return (b.historique || []).some(h => (h.email || '').toLowerCase() === me && ACTIONS_DEMANDEUR.includes(h.action));
+}
+
+// Bandeau « Mes actions » : ce que l'utilisateur doit faire, le plus urgent d'abord.
+// Compliance : demandes à valider (sauf les siennes), les plus anciennes en tête.
+function mesActions() {
+  const out = [];
+  brokers.forEach(b => {
+    const a = prochaineAction(b);
+    if (!a) return;
+    if (a.qui === 'cpl') {
+      if (isCPL && !(computeDemande(b) === 'en attente' && estAuteurDeLaDemande(b))) out.push({ b, a });
+    } else if (suitLaContrepartie(b)) out.push({ b, a });
+  });
+  out.sort((x, y) => (x.a.qui === y.a.qui ? 0 : x.a.qui === 'cpl' ? -1 : 1)
+    || (x.a.ordre - y.a.ordre) || ((y.a.age || 0) - (x.a.age || 0)) || x.b.nom.localeCompare(y.b.nom, 'fr'));
+  return out;
+}
+
+function mesActionsHtml() {
+  const list = mesActions();
+  if (!list.length) return `<div class="mes-actions mes-actions-vide"><strong>Mes actions :</strong> rien à faire pour vous en ce moment.</div>`;
+  const max = 6;
+  const rows = list.slice(0, max).map(({ b, a }) => `
+    <a href="#" class="mes-actions-row" onclick="event.preventDefault();openDetail('${b.spId}')">
+      <span class="mes-actions-nom">${esc(b.nom)}</span>${actionBadge(a)}</a>`).join('');
+  return `<div class="mes-actions">
+    <div class="mes-actions-titre">Mes actions <span>(${list.length})</span></div>
+    ${rows}
+    ${list.length > max ? `<div class="td-muted" style="margin-top:4px">Et ${list.length - max} autre${list.length - max > 1 ? 's' : ''} : utilisez le filtre « Action ».</div>` : ''}
+  </div>`;
+}
+
+// Frise de la demande en cours : Proposé, En revue Compliance, Validé.
+function friseHtml(b) {
+  const d = computeDemande(b);
+  if (b.archive || d === 'aucune') return '';
+  const etapes = ['Proposé', 'En revue Compliance', 'Validé'];
+  const actif = d === 'en attente' ? 1 : 0;
+  const retour = d === 'complément demandé' ? 'complément demandé' : d === 'rejetée' ? 'demande rejetée' : '';
+  return `<div class="frise">${etapes.map((e, i) => {
+    const cls = i < actif ? 'fait' : i === actif ? (retour ? 'retour' : 'actif') : '';
+    return `<div class="frise-etape ${cls}"><span class="frise-point">${i < actif ? '✓' : i + 1}</span><span>${i === 0 && retour ? `${e} (${retour})` : e}</span></div>`;
+  }).join('<div class="frise-trait"></div>')}</div>`;
+}
+
+// Changements entre le dossier officiel et le dossier proposé, pour le validateur.
+function changementsProposes(b) {
+  const out = [];
+  const rNew = b.niveauRisquePending || b.niveauRisque;
+  if (rNew !== b.niveauRisque) out.push(`Niveau de risque : ${b.niveauRisque || '—'} → ${rNew}`);
+  if (b.dateExpirationPending && formatDate(b.dateExpirationPending) !== formatDate(b.dateExpiration)) {
+    out.push(`Échéance du KYC : ${formatDate(b.dateExpiration)} → ${formatDate(b.dateExpirationPending)}`);
+  }
+  if (b.kycPending && b.kycPending !== b.kycLink) out.push('Lien du dossier KYC modifié');
+  const oldF = new Set(b.piecesDossier || []), newF = new Set(b.piecesDossierPending || []);
+  const oldNA = new Set(b.piecesNA || []), newNA = new Set(b.piecesNAPending || []);
+  const etat = (f, na, p) => f.has(p) ? 'fournie' : na.has(p) ? 'non applicable' : 'manquante';
+  const toutes = new Set([...getPiecesRequisesPourRisque(rNew), ...oldF, ...newF, ...oldNA, ...newNA]);
+  toutes.forEach(p => {
+    const avant = etat(oldF, oldNA, p), apres = etat(newF, newNA, p);
+    if (avant !== apres) out.push(`${p} : ${avant} → ${apres}`);
+  });
+  return out;
+}
+
+// ── Échanges : messages et décisions, enregistrés dans l'historique ─────────
+const ECHANGE_ACTIONS = ['Message', 'Création proposée', 'Demande de mise à jour du KYC', 'Demande corrigée et resoumise',
+  'Complément demandé', 'Demande rejetée', 'Demande refusée', 'Création refusée', 'Demande retirée',
+  'Création validée', 'Mise à jour du KYC validée'];
+const ECHANGE_AVEC_TEXTE = ['Complément demandé', 'Demande rejetée', 'Demande refusée', 'Création refusée', 'Demande retirée'];
+
+function echangesHtml(b) {
+  const me = (currentUser.email || '').toLowerCase();
+  const fmt = d => d ? new Date(d).toLocaleString('fr-FR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+  const items = (b.historique || []).filter(h => ECHANGE_ACTIONS.includes(h.action)).slice(-50);
+  const fil = items.map(h => {
+    if (h.action === 'Message') {
+      return `<div class="msg ${(h.email || '').toLowerCase() === me ? 'msg-moi' : ''}">
+        <div class="msg-entete">${esc(h.par || h.email || '')} · ${fmt(h.date)}</div>
+        <div class="msg-texte">${esc(h.detail || '')}</div></div>`;
+    }
+    const texte = ECHANGE_AVEC_TEXTE.includes(h.action) && h.detail ? `<div class="msg-evt-texte">${esc(h.detail)}</div>` : '';
+    return `<div class="msg-evt"><strong>${esc(h.action)}</strong> · ${esc(h.par || h.email || '')} · ${fmt(h.date)}${texte}</div>`;
+  }).join('') || `<p style="font-size:12.5px;color:var(--text-muted);font-style:italic">Aucun échange pour l'instant.</p>`;
+  const saisie = !hasColumn('HistoriqueKYC')
+    ? `<p style="font-size:12px;color:var(--text-muted)">Messages indisponibles : colonne HistoriqueKYC absente de la liste Brokers.</p>`
+    : b.archive ? '' : `
+      <textarea id="msg-textarea" class="form-input form-textarea" maxlength="1500" style="width:100%;min-height:70px" placeholder="Écrire un message (question, précision, pièce attendue...)"></textarea>
+      <div style="display:flex;justify-content:flex-end;margin-top:8px">
+        <button class="btn-primary" id="btn-msg" onclick="envoyerMessage()">Envoyer</button>
+      </div>`;
+  return `<div class="form-card">
+    <div style="font-size:11px;font-weight:700;color:var(--text-secondary);letter-spacing:.07em;text-transform:uppercase;margin-bottom:4px">Échanges</div>
+    <p style="font-size:12px;color:var(--text-secondary);margin-bottom:10px">Questions et réponses entre l'équipe KYC et la Compliance sur ce dossier. Chaque message est conservé et notifié par mail.</p>
+    <div class="msg-fil" id="msg-fil">${fil}</div>
+    ${saisie}
+  </div>`;
+}
+
+// Message : ajouté à l'historique. Notification : la Compliance écrit, le demandeur de la
+// demande en cours est prévenu ; un collaborateur écrit, la boîte de la Compliance l'est.
+async function envoyerMessage() {
+  const b = selectedBroker;
+  const ta = document.getElementById('msg-textarea');
+  const txt = (ta && ta.value || '').trim();
+  if (!b || !txt) return;
+  const btn = document.getElementById('btn-msg');
+  btn.disabled = true;
+  btn.textContent = 'Envoi...';
+  try {
+    const fresh = await fetchBroker(b.spId);
+    const fields = {};
+    addHistorique(fields, fresh, 'Message', txt);
+    await patchBroker(fresh, fields);
+    const to = isCPL ? (computeDemande(fresh) !== 'aucune' ? demandeurANotifier(fresh) : '') : CPL_MAIL;
+    notifier(to, `[CounterFlow] Nouveau message : ${fresh.nom}`, [
+      `<strong>${esc(currentUser.name)}</strong> a écrit sur la fiche de <strong>${esc(fresh.nom)}</strong> :`,
+      esc(txt).replace(/\n/g, '<br>')
+    ], fresh);
+    showToast('Message envoyé.', 'success');
+    await loadBrokers();
+    openDetail(b.spId);
+    const fil = document.getElementById('msg-fil');
+    if (fil) fil.scrollTop = fil.scrollHeight;
+  } catch (e) {
+    console.error(e);
+    showToast(`Erreur : ${esc(e.message)}`, 'error');
+    btn.disabled = false;
+    btn.textContent = 'Envoyer';
+  }
+}
+
 // Nombre de pièces du référentiel présentes dans le dossier de la contrepartie,
 // parmi celles attendues pour SON niveau de risque (13 ou 14 selon le cas, jamais
 // un total fixe). Seuls les libellés exacts du référentiel comptent : une valeur
@@ -796,8 +1083,9 @@ function resumeDossier(risque, lien, dateExp, pieces, piecesNA) {
 // ═══════════════════════════════════════════════════════════
 function ficheLink(b) { return `${window.location.origin}/counterflow.html#${b.spId}`; }
 
+// Renvoie true si le mail est parti, false en cas d'échec, null sans destinataire.
 async function envoyerNotification(to, subject, paragraphs, b) {
-  if (!to) return;
+  if (!to) return null;
   const html = `<div style="font-family:Arial,sans-serif;font-size:14px;color:#111;line-height:1.6">
     <p>Bonjour,</p>
     ${paragraphs.map(p => `<p>${p}</p>`).join('')}
@@ -809,7 +1097,16 @@ async function envoyerNotification(to, subject, paragraphs, b) {
       message: { subject, body: { contentType: 'HTML', content: html }, toRecipients: [{ emailAddress: { address: to } }] },
       saveToSentItems: true
     }, GRAPH_SCOPES_MAIL);
-  } catch (e) { console.warn('Notification non envoyée :', e.message); }
+    return true;
+  } catch (e) { console.warn('Notification non envoyée :', e.message); return false; }
+}
+
+// Envoi non bloquant ; l'utilisateur est prévenu si le mail n'a pas pu partir.
+function notifier(to, subject, paragraphs, b) {
+  return envoyerNotification(to, subject, paragraphs, b).then(ok => {
+    if (ok === false) showToast(`Le mail de notification à ${esc(to)} n'a pas pu être envoyé : prévenez la personne directement.`, 'info');
+    return ok;
+  });
 }
 
 // Demandeur à prévenir d'une décision (jamais l'auteur de la décision lui-même)
@@ -837,8 +1134,8 @@ function matchValidite(b, f) {
 function renderListe() {
   const visibles = brokers.filter(b => showArchived || !b.archive);
   const filtered = visibles.filter(b => {
-    if (statusFilter !== 'all' && !matchValidite(b, statusFilter)) return false;
-    if (demandeFilter !== 'all' && computeDemande(b) !== demandeFilter) return false;
+    if (statusFilter !== 'all' && autorisation(b) !== statusFilter) return false;
+    if (demandeFilter !== 'all') { const a = prochaineAction(b); if (!a || a.qui !== demandeFilter) return false; }
     if (equipeFilter !== 'all' && !b.equipes.includes(equipeFilter)) return false;
     if (risqueFilter !== 'all' && dossierAffiche(b).niveauRisque !== risqueFilter) return false;
     return true;
@@ -850,20 +1147,18 @@ function renderListe() {
     return `<button class="filter-pill" ${st} onclick="${setter}('${value.replace(/'/g,"\\'")}')">${label}${count!=null?` <span style="opacity:.6">(${count})</span>`:''}</button>`;
   };
 
-  const nbValidite = s => visibles.filter(b => matchValidite(b, s)).length;
-  const nbDemande  = s => visibles.filter(b => computeDemande(b) === s).length;
-  const validitePills = [
-    pill('Tous','all',statusFilter,'setStatusFilter',visibles.length),
-    pill('À jour','à jour',statusFilter,'setStatusFilter',nbValidite('à jour')),
-    pill('Bientôt expiré','bientôt expiré',statusFilter,'setStatusFilter',nbValidite('bientôt expiré')),
-    pill('Expiré','expiré',statusFilter,'setStatusFilter',nbValidite('expiré')),
-    pill('Non validé','non validé',statusFilter,'setStatusFilter',nbValidite('non validé'))
+  const nbAuto = a => visibles.filter(b => autorisation(b) === a).length;
+  const nbQui = q => visibles.filter(b => { const a = prochaineAction(b); return a && a.qui === q; }).length;
+  const autorisationPills = [
+    pill('Toutes','all',statusFilter,'setStatusFilter',visibles.length),
+    pill('Autorisée','autorisée',statusFilter,'setStatusFilter',nbAuto('autorisée')),
+    pill('À renouveler','à renouveler',statusFilter,'setStatusFilter',nbAuto('à renouveler')),
+    pill('Non autorisée','non autorisée',statusFilter,'setStatusFilter',nbAuto('non autorisée'))
   ].join('');
-  const demandePills = [
+  const actionPills = [
     pill('Toutes','all',demandeFilter,'setDemandeFilter'),
-    pill('En attente','en attente',demandeFilter,'setDemandeFilter',nbDemande('en attente')),
-    pill('Complément demandé','complément demandé',demandeFilter,'setDemandeFilter',nbDemande('complément demandé')),
-    pill('Rejetée','rejetée',demandeFilter,'setDemandeFilter',nbDemande('rejetée'))
+    pill('À faire : équipe KYC','kyc',demandeFilter,'setDemandeFilter',nbQui('kyc')),
+    pill('À faire : Compliance','cpl',demandeFilter,'setDemandeFilter',nbQui('cpl'))
   ].join('');
   const equipePills = [pill('Tous','all',equipeFilter,'setEquipeFilter')]
     .concat(EQUIPES.map(e => pill(e, e, equipeFilter, 'setEquipeFilter'))).join('');
@@ -873,17 +1168,16 @@ function renderListe() {
   const archivePill = nbArchivees ? `<button class="filter-pill" onclick="toggleShowArchived()" ${showArchived ? 'style="background:var(--navy);color:#fff;border-color:var(--navy)"' : ''}>Afficher les archivées <span style="opacity:.6">(${nbArchivees})</span></button>` : '';
 
   const rows = filtered.map(b => {
-    const st = computeValidite(b);
     const d = dossierAffiche(b);
     const nameCls = needsBlinking(b) ? 'name-blink-expired' : '';
     return `<tr onclick="openDetail('${b.spId}')" class="${b.archive ? 'cf-archived' : ''}">
-      <td><span class="${nameCls}" style="font-size:13px;${nameCls?'':'font-weight:600;color:#111827'}">${esc(b.nom)}</span>${b.archive ? ' ' + bdg('Archivée','bdg-archive') : ''}</td>
+      <td><span class="${nameCls}" style="font-size:13px;${nameCls?'':'font-weight:600;color:#111827'}">${esc(b.nom)}</span></td>
       <td>${b.equipes.length ? b.equipes.map(e => bdg(e,'bdg-equipe')).join(' ') : '<span class="td-muted">—</span>'}</td>
       <td>${d.niveauRisque ? bdg(d.niveauRisque, RISQUE_CLASS[d.niveauRisque]||'bdg-risque-moyen') : '<span class="td-muted">—</span>'}</td>
       <td class="td-muted">${esc(classesActifLabel(b))}</td>
       <td class="td-muted">${formatDate(d.dateExpiration)}${d.proposition && d.dateExpiration ? ' <span style="opacity:.7">(proposée)</span>' : ''}</td>
-      <td>${bdg(st, STATUS_CLASS[st])} ${echeanceSecondaire(b)}</td>
-      <td>${demandeBadge(b) || '<span class="td-muted">—</span>'}</td>
+      <td>${autorisationBadge(b)}</td>
+      <td>${actionBadge(prochaineAction(b))}</td>
     </tr>`;
   }).join('') || `<tr><td colspan="7" style="padding:24px;text-align:center;color:var(--text-secondary)">Aucune contrepartie dans cette catégorie</td></tr>`;
 
@@ -906,12 +1200,9 @@ function renderListe() {
       Envoyer les relances KYC
     </button>` : '';
 
-  const nbExpirees = visibles.filter(b => !estJamaisValidee(b) && computeEcheance(b) === 'expiré').length;
-  const nbNonValides = visibles.filter(b => !dossierOfficielValide(b)).length;
-  const nbAValider = nbDemande('en attente');
-  const aValider = isCPL && nbAValider
-    ? `&nbsp;·&nbsp; <a href="#" onclick="event.preventDefault();setDemandeFilter('en attente')" style="color:#475569;font-weight:600">${nbAValider} demande${nbAValider>1?'s':''} à valider</a>`
-    : '';
+  const nbNonAuto = nbAuto('non autorisée');
+  const nbAValider = visibles.filter(b => computeDemande(b) === 'en attente').length;
+  const lienFiltre = (txt, fn, val) => `<a href="#" onclick="event.preventDefault();${fn}('${val}')" style="color:#475569;font-weight:600">${txt}</a>`;
 
   document.getElementById('view-liste').innerHTML = `
     <div class="section-header">
@@ -919,8 +1210,9 @@ function renderListe() {
         <div class="eyebrow" style="margin-bottom:9px">Contreparties autorisées · KYC</div>
         <h1 class="page-title" style="margin:0 0 7px">CounterFlow</h1>
         <p class="section-desc">${visibles.length} contrepartie${visibles.length>1?'s':''} suivie${visibles.length>1?'s':''}
-          &nbsp;·&nbsp; ${nbExpirees} expirée${nbExpirees>1?'s':''}
-          ${nbNonValides ? `&nbsp;·&nbsp; <a href="#" onclick="event.preventDefault();setStatusFilter('non validé')" style="color:#475569;font-weight:600">${nbNonValides} non validée${nbNonValides>1?'s':''}</a>` : ''} ${aValider}
+          &nbsp;·&nbsp; ${nbAuto('autorisée') + nbAuto('à renouveler')} autorisée${nbAuto('autorisée') + nbAuto('à renouveler')>1?'s':''}
+          ${nbNonAuto ? `&nbsp;·&nbsp; ${lienFiltre(`${nbNonAuto} non autorisée${nbNonAuto>1?'s':''}`, 'setStatusFilter', 'non autorisée')}` : ''}
+          ${isCPL && nbAValider ? `&nbsp;·&nbsp; ${lienFiltre(`${nbAValider} demande${nbAValider>1?'s':''} à valider`, 'setDemandeFilter', 'cpl')}` : ''}
           &nbsp;·&nbsp;
           <button class="list-refresh" id="list-refresh-btn" onclick="manualRefresh()" title="Rafraîchir depuis SharePoint">
             ${svgIcon('<polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10"/><path d="M20.49 15a9 9 0 0 1-14.85 3.36L1 14"/>')}
@@ -937,15 +1229,16 @@ function renderListe() {
         </button>
       </div>
     </div>
+    ${mesActionsHtml()}
     <div class="cpl-filters">
-      <span class="filter-group-label">Validité KYC</span>${validitePills}
-      <span class="filter-group-label" style="margin-left:10px">Demande</span>${demandePills}
+      <span class="filter-group-label">Autorisation</span>${autorisationPills}
+      <span class="filter-group-label" style="margin-left:10px">Action</span>${actionPills}
     </div>
     <div class="cpl-filters">
       <span class="filter-group-label">Équipe</span>${equipePills}
       <span class="filter-group-label" style="margin-left:10px">Risque</span>${risquePills}
       ${archivePill}
-      <input type="text" placeholder="Rechercher..." oninput="searchTable(this.value)"
+      <input type="text" id="cf-search" placeholder="Rechercher..." value="${esc(searchQuery)}" oninput="searchTable(this.value)"
         style="margin-left:auto;padding:4px 10px;border-radius:6px;border:1px solid var(--border);font-size:12px;font-family:inherit;width:170px">
     </div>
     <div class="table-wrapper">
@@ -956,19 +1249,36 @@ function renderListe() {
           <th style="width:100px">Risque</th>
           <th style="min-width:140px">Classe(s) d'actif</th>
           <th style="width:120px">Expiration KYC</th>
-          <th style="width:115px">Validité KYC</th>
-          <th style="width:160px">Demande</th>
+          <th style="width:150px">Autorisation</th>
+          <th style="min-width:230px">Prochaine action</th>
         </tr></thead>
         <tbody id="cf-tbody">${rows}</tbody>
       </table>
     </div>`;
+  if (searchQuery) searchTable(searchQuery);
 }
 
 function searchTable(q) {
+  searchQuery = q || '';
+  const needle = searchQuery.toLowerCase();
   document.querySelectorAll('#cf-tbody tr').forEach(r => {
-    r.style.display = r.textContent.toLowerCase().includes(q.toLowerCase()) ? '' : 'none';
+    r.style.display = r.textContent.toLowerCase().includes(needle) ? '' : 'none';
   });
 }
+
+// Rafraîchissement automatique de la liste toutes les 2 minutes : seulement sur la liste,
+// onglet visible, sans fenêtre ouverte ni saisie en cours.
+const CF_REFRESH_MS = 2 * 60 * 1000;
+function autoRefreshCF() {
+  if (!spListBrokersId || currentView !== 'liste' || document.visibilityState !== 'visible') return;
+  if (document.querySelector('.cf-modal-overlay')) return;
+  const a = document.activeElement;
+  if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) return;
+  if (lastLoadedAt && Date.now() - lastLoadedAt.getTime() < CF_REFRESH_MS - 5000) return;
+  loadBrokers();
+}
+setInterval(autoRefreshCF, 15000);
+document.addEventListener('visibilitychange', autoRefreshCF);
 
 // ═══════════════════════════════════════════════════════════
 // FICHE DÉTAIL
@@ -977,29 +1287,18 @@ function openDetail(spId) {
   selectedBroker = brokers.find(b => b.spId === spId);
   if (!selectedBroker) return;
   const b = selectedBroker;
-  const st = computeValidite(b);
   const demande = computeDemande(b);
   const nameCls = needsBlinking(b) ? 'name-blink-expired' : '';
   const jamaisValidee = estJamaisValidee(b);
   const affiche = dossierAffiche(b);
-
-  // Raisons du clignotement, affichées sous le nom
-  const days = daysToExpiration(b);
   const echeance = computeEcheance(b);
   const officielValide = dossierOfficielValide(b);
-  const blinkReasons = [];
-  if (!jamaisValidee && echeance === 'expiré') {
-    blinkReasons.push(days === null ? "Aucune date d'expiration renseignée" : `KYC expiré depuis ${Math.abs(days)} jour(s)`);
-  }
-  if (demande === 'rejetée') {
-    blinkReasons.push(`Dernière demande rejetée par la compliance${b.motifRejet ? ' : ' + b.motifRejet : ''}`);
-  }
-  const blinkReasonsHtml = blinkReasons.length && !b.archive
-    ? `<div style="margin-top:4px;font-size:12px;font-weight:600;color:#DC2626">${blinkReasons.map(esc).join(' · ')}</div>`
-    : '';
+  const action = prochaineAction(b);
+  const auteur = estAuteurDeLaDemande(b);
+  const motifAuto = autorisationMotif(b);
+
   const piecesRequises = getPiecesRequisesPourRisque(affiche.niveauRisque);
   const manquantes = piecesManquantes(affiche.niveauRisque, affiche.piecesDossier, affiche.piecesNA);
-
   const piecesChecklist = piecesRequises.map(p => {
     const ok = (affiche.piecesDossier || []).includes(p);
     const na = !ok && (affiche.piecesNA || []).includes(p);
@@ -1010,7 +1309,7 @@ function openDetail(spId) {
     </div>`;
   }).join('');
 
-  // Bloc "Validation compliance" (compliance uniquement, demande en attente)
+  // ── Bloc « Validation compliance » (compliance, demande en attente) ──
   const hasPending = hasPendingProposal(b);
   const dossierPanel = (titre, titreColor, risque, dateExpVal, kycVal, piecesVal, naVal) => `
     <div>
@@ -1024,14 +1323,21 @@ function openDetail(spId) {
       </ul>
       ${(naVal||[]).length ? `<div style="font-size:12.5px;color:#374151;margin:6px 0 4px"><strong style="color:var(--navy)">Non applicables :</strong></div>
       <ul style="margin:0 0 0 18px;padding:0;font-size:12px;color:var(--text-muted)">${naVal.map(p => `<li>${esc(p)}</li>`).join('')}</ul>` : ''}
-      ${(() => { const m = piecesManquantes(risque, piecesVal, naVal); return m.length ? `<div style="font-size:12.5px;color:#92400E;margin:6px 0 4px"><strong>Manquantes :</strong></div>
-      <ul style="margin:0 0 0 18px;padding:0;font-size:12px;color:#92400E">${m.map(p => `<li>${esc(p)}</li>`).join('')}</ul>` : ''; })()}
     </div>`;
-  const proposePanel = hasPending
-    ? dossierPanel(jamaisValidee ? 'Dossier proposé (nouvelle contrepartie)' : 'Nouveau dossier proposé', '#2563EB',
-        b.niveauRisquePending || b.niveauRisque, b.dateExpirationPending, b.kycPending, b.piecesDossierPending, b.piecesNAPending)
-    : dossierPanel('Dossier proposé (nouvelle contrepartie)', '#2563EB', b.niveauRisque, b.dateExpiration, b.kycLink, b.piecesDossier, b.piecesNA);
-  const auteur = estAuteurDeLaDemande(b);
+  const prop = hasPending
+    ? { risque: b.niveauRisquePending || b.niveauRisque, date: b.dateExpirationPending, kyc: b.kycPending, pieces: b.piecesDossierPending, na: b.piecesNAPending }
+    : { risque: b.niveauRisque, date: b.dateExpiration, kyc: b.kycLink, pieces: b.piecesDossier, na: b.piecesNA };
+  const proposePanel = dossierPanel(jamaisValidee ? 'Dossier proposé (nouvelle contrepartie)' : 'Nouveau dossier proposé', '#2563EB',
+    prop.risque, prop.date, prop.kyc, prop.pieces, prop.na);
+  const changements = jamaisValidee ? [] : changementsProposes(b);
+  const ecart = ecartEcheance(prop.risque, prop.date, b.dateDemande);
+  const manquantesProp = piecesManquantes(prop.risque, prop.pieces, prop.na);
+  const alertes = [
+    ecart ? `<div class="cf-alerte">${esc(ecart)}</div>` : '',
+    !prop.date ? `<div class="cf-alerte">Aucune date d'expiration proposée.</div>` : '',
+    manquantesProp.length ? `<div class="cf-alerte">${manquantesProp.length} pièce${manquantesProp.length>1?'s':''} manquante${manquantesProp.length>1?'s':''} : ${manquantesProp.map(esc).join(' ; ')}</div>` : ''
+  ].join('');
+  const age = joursDepuis(b.dateDemande);
   const validationBlockHtml = (isCPL && demande === 'en attente') ? `
     <div class="form-card validation-card" style="margin-bottom:14px">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
@@ -1039,16 +1345,22 @@ function openDetail(spId) {
         ${bdg('Demande en attente','bdg-attente-validation')}
       </div>
       <p style="font-size:12px;color:var(--text-secondary);margin-bottom:14px">
-        ${jamaisValidee ? 'Nouvelle contrepartie proposée' : 'Mise à jour du KYC demandée'} par ${esc(b.demandeParEmail || '—')} le ${formatDate(b.dateDemande)}.
+        ${jamaisValidee ? 'Nouvelle contrepartie proposée' : 'Mise à jour du KYC demandée'} par ${esc(b.demandeParEmail || '—')} le ${formatDate(b.dateDemande)}${age != null ? ` (en attente depuis ${age} jour${age>1?'s':''})` : ''}.
       </p>
       ${jamaisValidee
         ? `<div class="validation-compare" style="grid-template-columns:1fr">${proposePanel}</div>`
-        : `<div class="validation-compare">
-             ${dossierPanel('Dossier actuel (validé)', 'var(--text-muted)', b.niveauRisque, b.dateExpiration, b.kycLink, b.piecesDossier, b.piecesNA)}
-             ${proposePanel}
-           </div>`}
+        : `<div style="font-size:11px;font-weight:700;color:#2563EB;text-transform:uppercase;margin-bottom:6px">Changements proposés</div>
+           ${changements.length ? `<ul class="cf-changements">${changements.map(c => `<li>${esc(c)}</li>`).join('')}</ul>`
+             : '<p style="font-size:12.5px;color:var(--text-secondary)">Aucun changement par rapport au dossier actuel.</p>'}
+           <details style="margin-top:10px"><summary style="font-size:12px;color:var(--navy);cursor:pointer;font-weight:600">Voir les deux dossiers complets</summary>
+             <div class="validation-compare" style="margin-top:10px">
+               ${dossierPanel('Dossier actuel (validé)', 'var(--text-muted)', b.niveauRisque, b.dateExpiration, b.kycLink, b.piecesDossier, b.piecesNA)}
+               ${proposePanel}
+             </div>
+           </details>`}
+      ${alertes ? `<div style="margin-top:12px">${alertes}</div>` : ''}
       ${auteur ? `<p style="font-size:12px;color:#92400E;background:#FFFBEB;border:1px solid #FDE68A;border-radius:6px;padding:8px 12px;margin-top:14px">
-          Vous êtes l'auteur de cette demande : elle doit être validée par un autre membre de la compliance. Vous pouvez la renvoyer ou la rejeter.</p>` : ''}
+          Vous êtes l'auteur de cette demande : elle doit être validée par un autre membre de la compliance.</p>` : ''}
       <div style="display:flex;gap:8px;margin-top:16px;flex-wrap:wrap">
         <button class="btn-primary" style="flex:1;justify-content:center;background:#15803D;border-color:#15803D${auteur ? ';opacity:.45;cursor:not-allowed' : ''}" ${auteur ? 'disabled' : ''} onclick="validerKYCPending()">
           ${svgIcon('<polyline points="20 6 9 17 4 12"/>')}Valider
@@ -1056,13 +1368,13 @@ function openDetail(spId) {
         <button class="btn-secondary" style="flex:1;justify-content:center;color:#A16207;border-color:#FDE68A" onclick="openDecisionModal('complement')">
           ${svgIcon('<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>')}Demander un complément
         </button>
-        <button class="btn-secondary" style="flex:1;justify-content:center;color:#DC2626;border-color:#FECACA" onclick="openDecisionModal('rejet')">
-          ${svgIcon('<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>')}Rejeter
-        </button>
+        ${auteur ? '' : `<button class="btn-secondary" style="flex:1;justify-content:center;color:#DC2626;border-color:#FECACA" onclick="openDecisionModal('refus')">
+          ${svgIcon('<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>')}Refuser
+        </button>`}
       </div>
     </div>` : '';
 
-  // Retour de la compliance (visible de tous) : complément demandé ou rejet
+  // Retour de la compliance (visible de tous) : complément demandé ou ancien rejet
   const retourHtml = ((demande === 'rejetée' || demande === 'complément demandé') && b.motifRejet) ? `
     <div class="form-card" style="border-color:${demande === 'rejetée' ? '#FBCFE8;background:#FDF2F8' : '#FDE68A;background:#FEFCE8'};margin-bottom:14px">
       <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap">
@@ -1070,21 +1382,29 @@ function openDetail(spId) {
         <span style="font-size:12px;color:var(--text-secondary)">par ${esc(b.valideParEmail||'—')} le ${formatDate(b.dateValidation)}</span>
       </div>
       <div style="font-size:12.5px;color:#374151"><strong>${demande === 'rejetée' ? 'Motif' : 'Complément attendu'} :</strong> ${esc(b.motifRejet)}</div>
-      ${hasPending ? `<div style="font-size:12px;color:var(--text-secondary);margin-top:6px">La proposition est conservée : utilisez « Corriger et resoumettre » pour la reprendre.</div>` : ''}
+      ${hasPending ? `<div style="font-size:12px;color:var(--text-secondary);margin-top:6px">La proposition est conservée : utilisez « ${demande === 'rejetée' ? 'Corriger et resoumettre' : 'Compléter et resoumettre'} » pour la reprendre, ou répondez dans les échanges.</div>` : ''}
     </div>` : '';
 
-  // Action principale : bloquée tant qu'une demande attend la validation
+  // ── Actions ──
+  const majLabel = demande === 'complément demandé' && hasPending ? 'Compléter et resoumettre'
+    : demande === 'rejetée' && hasPending ? 'Corriger et resoumettre' : 'Mettre à jour le KYC';
   const majBtn = demande === 'en attente'
     ? `<button class="btn-primary" style="width:100%;justify-content:center;opacity:.5;cursor:not-allowed" disabled>
         ${svgIcon('<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>')}
         Mettre à jour le KYC
       </button>
-      <p style="font-size:11.5px;color:var(--text-secondary);margin-top:8px">Une demande est déjà en attente de validation par la compliance.</p>`
+      <p style="font-size:11.5px;color:var(--text-secondary);margin-top:8px">Une demande est déjà en revue par la compliance.</p>`
     : `<button class="btn-primary" style="width:100%;justify-content:center" onclick="goMajKYC()">
         ${svgIcon('<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>')}
-        ${(demande === 'rejetée' || demande === 'complément demandé') && hasPending ? 'Corriger et resoumettre' : 'Mettre à jour le KYC'}
+        ${majLabel}
       </button>`;
-  // Validation d'un dossier officiel existant jamais validé (aucune demande en cours)
+  // Retirer sa demande (auteur) ou refuser une demande renvoyée au demandeur (compliance)
+  const peutAnnuler = !b.archive && demande !== 'aucune' && (auteur || (isCPL && demande !== 'en attente'));
+  const annulerBtn = peutAnnuler ? `
+    <button class="btn-secondary" style="width:100%;justify-content:center;margin-top:8px;color:#B91C1C;border-color:#FECACA" onclick="openDecisionModal('${auteur ? 'retrait' : 'refus'}')">
+      ${svgIcon('<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>')}
+      ${auteur ? (jamaisValidee ? 'Retirer ma proposition' : 'Retirer ma demande') : (jamaisValidee ? 'Refuser la création' : 'Refuser la demande')}
+    </button>` : '';
   const validerExistantBtn = (isCPL && !officielValide && !jamaisValidee && demande === 'aucune' && !b.archive) ? `
     <button class="btn-primary" style="width:100%;justify-content:center;margin-top:8px;background:#15803D;border-color:#15803D" onclick="validerDossierExistant()">
       ${svgIcon('<polyline points="20 6 9 17 4 12"/>')}
@@ -1096,7 +1416,7 @@ function openDetail(spId) {
       ${b.archive ? 'Réactiver la contrepartie' : 'Archiver la contrepartie'}
     </button>` : '';
 
-  // Historique (plus récent en premier)
+  // Historique complet (plus récent en premier)
   const histo = [...(b.historique || [])].reverse();
   const histoHtml = histo.length ? histo.map(h => `
     <div class="histo-item">
@@ -1106,27 +1426,25 @@ function openDetail(spId) {
     </div>`).join('')
     : `<p style="font-size:12.5px;color:var(--text-muted);font-style:italic">${hasColumn('HistoriqueKYC') ? 'Aucune action enregistrée depuis la mise en place de l\'historique.' : 'Historique indisponible : colonne HistoriqueKYC absente de la liste Brokers.'}</p>`;
 
+  const autoColor = autorisation(b) === 'non autorisée' ? '#DC2626' : '#C2410C';
   document.getElementById('view-detail').innerHTML = `
     <button class="back-btn" onclick="goListe()">${svgIcon('<polyline points="15 18 9 12 15 6"/>')}Retour aux contreparties</button>
+    ${friseHtml(b)}
     ${validationBlockHtml}
     ${retourHtml}
     <div class="detail-grid">
       <div style="display:flex;flex-direction:column;gap:12px">
         <div class="form-card">
-          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:12px">
-            <div>
-              <div class="section-title ${nameCls}" style="font-size:19px">${esc(b.nom)}</div>
-              ${blinkReasonsHtml}
-              <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">
-                ${bdg(st, STATUS_CLASS[st])}
-                ${echeanceSecondaire(b)}
-                ${demandeBadge(b)}
-                ${b.archive ? bdg('Archivée','bdg-archive') : ''}
-                ${affiche.niveauRisque ? bdg(`Risque ${affiche.niveauRisque.toLowerCase()}`, RISQUE_CLASS[affiche.niveauRisque]) : ''}
-                ${b.equipes.map(e => bdg(e,'bdg-equipe')).join(' ')}
-              </div>
-              ${isCPL ? statutManuelHtml(b) : ''}
+          <div style="margin-bottom:12px">
+            <div class="section-title ${nameCls}" style="font-size:19px">${esc(b.nom)}</div>
+            ${motifAuto && !b.archive ? `<div style="margin-top:4px;font-size:12px;font-weight:600;color:${autoColor}">${esc(motifAuto)}</div>` : ''}
+            <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">
+              ${autorisationBadge(b)}
+              ${demandeBadge(b)}
+              ${affiche.niveauRisque ? bdg(`Risque ${affiche.niveauRisque.toLowerCase()}`, RISQUE_CLASS[affiche.niveauRisque]) : ''}
+              ${b.equipes.map(e => bdg(e,'bdg-equipe')).join(' ')}
             </div>
+            ${action ? `<div style="margin-top:10px;font-size:12.5px;color:#374151"><strong style="color:var(--navy)">Prochaine action :</strong> ${actionBadge(action)}</div>` : ''}
           </div>
           <div style="display:flex;flex-direction:column;gap:8px;border-top:1px solid var(--border);padding-top:12px;font-size:13px;color:#374151">
             ${jamaisValidee ? `<div style="font-size:12px;color:#475569;background:#F1F5F9;border-radius:6px;padding:8px 12px">Contrepartie pas encore validée par la compliance : les informations ci-dessous sont celles proposées, pas un dossier officiel.</div>`
@@ -1154,14 +1472,17 @@ function openDetail(spId) {
           ${piecesChecklist}
         </div>
 
-        <!-- COMMENTAIRE (édition inline, ouverte à tous ; chaque modification est historisée) -->
+        ${echangesHtml(b)}
+
+        <!-- NOTE PERMANENTE (édition inline, ouverte à tous ; chaque modification est historisée) -->
         <div class="form-card">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
-            <div style="font-size:11px;font-weight:700;color:var(--text-secondary);letter-spacing:.07em;text-transform:uppercase">Commentaire</div>
-            <button class="btn-secondary" onclick="startEditCommentaire()" title="Modifier le commentaire" style="padding:6px 10px">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+            <div style="font-size:11px;font-weight:700;color:var(--text-secondary);letter-spacing:.07em;text-transform:uppercase">Note permanente</div>
+            <button class="btn-secondary" onclick="startEditCommentaire()" title="Modifier la note" style="padding:6px 10px">
               ${svgIcon('<path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5z"/>')}
             </button>
           </div>
+          <p style="font-size:12px;color:var(--text-secondary);margin-bottom:8px">Information durable sur la contrepartie (dérogation, particularité juridique, pièces manquantes). Pour une question, utilisez les échanges.</p>
           <div id="commentaire-read" style="font-size:13px;line-height:1.6"></div>
           <div id="commentaire-edit" class="hidden">
             <textarea id="commentaire-textarea" class="form-input form-textarea" style="width:100%;min-height:110px"
@@ -1177,6 +1498,7 @@ function openDetail(spId) {
         <div class="form-card">
           <div style="font-size:11px;font-weight:700;color:var(--text-secondary);letter-spacing:.07em;text-transform:uppercase;margin-bottom:10px">Actions</div>
           ${b.archive ? '<p style="font-size:12px;color:var(--text-secondary);margin-bottom:8px">Contrepartie archivée : elle n\'est plus suivie ni relancée.</p>' : majBtn}
+          ${annulerBtn}
           ${validerExistantBtn}
           ${archiveBtn}
         </div>
@@ -1190,6 +1512,8 @@ function openDetail(spId) {
   renderCommentaireRead();
   showView('detail');
   window.scrollTo({top:0, behavior:'smooth'});
+  const fil = document.getElementById('msg-fil');
+  if (fil) fil.scrollTop = fil.scrollHeight;
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -1230,7 +1554,7 @@ async function submitCommentaire() {
     const fresh = await fetchBroker(selectedBroker.spId);
     const fields = { commentaire: txt }; // nom interne SharePoint en minuscules (sensible à la casse)
     addHistorique(fields, fresh, 'Commentaire modifié', txt || '(commentaire effacé)');
-    await graphPatch(`/sites/${spSiteId}/lists/${spListBrokersId}/items/${selectedBroker.spId}/fields`, fields);
+    await patchBroker(fresh, fields);
     showToast('Commentaire mis à jour.', 'success');
     await loadBrokers();
     openDetail(selectedBroker.spId);
@@ -1339,7 +1663,7 @@ function selectedPiecesNA(viewId) {
 function commentaireFormSection(viewId, fieldId, initialValue) {
   return `
     <div class="form-group full-width">
-      <label class="form-label" id="${fieldId}-label">Commentaire</label>
+      <label class="form-label" id="${fieldId}-label">Note</label>
       <textarea id="${fieldId}" class="form-input form-textarea" style="width:100%;min-height:90px"
         placeholder="Contexte, pièces manquantes, dérogation temporaire...">${esc(initialValue || '')}</textarea>
       <p id="${fieldId}-help" class="hidden" style="font-size:11.5px;color:#DC2626;margin-top:5px;font-weight:500">
@@ -1373,7 +1697,7 @@ function updateCommentaireRequirement(viewId) {
   const requis = commentaireRequisPour(viewId);
   const label = document.getElementById(`${fieldId}-label`);
   const help = document.getElementById(`${fieldId}-help`);
-  if (label) label.innerHTML = requis ? 'Commentaire <span style="color:#DC2626">*</span>' : 'Commentaire';
+  if (label) label.innerHTML = requis ? 'Note <span style="color:#DC2626">*</span>' : 'Note';
   if (help) help.classList.toggle('hidden', !requis);
 }
 
@@ -1381,6 +1705,31 @@ function updateCommentaireRequirement(viewId) {
 // de nouvelleRisqueSel (formulaire "Nouvelle contrepartie") : les deux vues gardent
 // leur HTML après navigation, il faut donc une variable par formulaire.
 let majKycRisqueSel = null;
+
+// Aide à la saisie de l'échéance : durée de référence selon le risque, date proposée
+// (remplie automatiquement si le champ est vide) et alerte si la date saisie la dépasse.
+function updateEcheanceHint(viewId, autofill) {
+  const nouvelle = viewId === 'view-nouvelle';
+  const risque = nouvelle ? nouvelleRisqueSel : majKycRisqueSel;
+  const input = document.querySelector(`#${viewId} #${nouvelle ? 'cf-date-exp' : 'kyc-date-exp'}`);
+  const hint = document.getElementById(nouvelle ? 'nouvelle-echeance-hint' : 'majkyc-echeance-hint');
+  if (!input || !hint) return;
+  const ref = echeanceReference(risque);
+  if (!ref) { hint.innerHTML = ''; return; }
+  if (autofill && !input.value) input.value = dateInput(ref);
+  const ecart = ecartEcheance(risque, input.value);
+  hint.innerHTML = `Durée de référence pour un risque ${risque.toLowerCase()} : ${dureeLabel(risque)}, soit le ${formatDate(ref)}.`
+    + (input.value !== dateInput(ref) ? ` <a href="#" onclick="event.preventDefault();appliquerEcheance('${viewId}')" style="color:var(--navy);font-weight:600">Appliquer cette date</a>` : '')
+    + (ecart ? `<div style="color:#B45309;font-weight:600;margin-top:3px">${esc(ecart)} Expliquez la raison dans la note : la compliance la verra.</div>` : '');
+}
+
+function appliquerEcheance(viewId) {
+  const nouvelle = viewId === 'view-nouvelle';
+  const ref = echeanceReference(nouvelle ? nouvelleRisqueSel : majKycRisqueSel);
+  const input = document.querySelector(`#${viewId} #${nouvelle ? 'cf-date-exp' : 'kyc-date-exp'}`);
+  if (ref && input) input.value = dateInput(ref);
+  updateEcheanceHint(viewId);
+}
 
 function goMajKYC() {
   const b = selectedBroker;
@@ -1398,7 +1747,7 @@ function goMajKYC() {
     <div style="max-width:600px">
       <div class="form-card">
         <div style="margin-bottom:18px">
-          <h2 class="section-title" style="font-size:18px">${reprise ? 'Corriger et resoumettre la demande' : 'Mettre à jour le KYC'}</h2>
+          <h2 class="section-title" style="font-size:18px">${reprise ? (computeDemande(b) === 'complément demandé' ? 'Compléter et resoumettre la demande' : 'Corriger et resoumettre la demande') : 'Mettre à jour le KYC'}</h2>
           <p class="section-desc">Contrepartie : ${esc(b.nom)}</p>
         </div>
         ${reprise && b.motifRejet ? `<p style="font-size:12.5px;color:#92400E;background:#FFFBEB;border:1px solid #FDE68A;border-radius:8px;padding:10px 12px;margin-bottom:10px">
@@ -1419,7 +1768,8 @@ function goMajKYC() {
           </div>
           <div class="form-group full-width">
             <label class="form-label">Nouvelle date d'expiration *</label>
-            <input type="date" id="kyc-date-exp" class="form-input" value="${esc(dateInitiale)}">
+            <input type="date" id="kyc-date-exp" class="form-input" value="${esc(dateInitiale)}" oninput="updateEcheanceHint('view-maj-kyc')">
+            <div id="majkyc-echeance-hint" class="echeance-hint"></div>
           </div>
           ${piecesDossierFormSection('view-maj-kyc', 'majkyc-pieces-checklist', majKycRisqueSel, piecesInitiales, naInitiales)}
           ${commentaireFormSection('view-maj-kyc', 'kyc-commentaire', b.commentaire)}
@@ -1435,6 +1785,7 @@ function goMajKYC() {
   showView('maj-kyc');
   window.scrollTo(0,0);
   updateCommentaireRequirement('view-maj-kyc');
+  updateEcheanceHint('view-maj-kyc', true);
 }
 
 function setMajKycRisque(r) {
@@ -1443,6 +1794,7 @@ function setMajKycRisque(r) {
   majKycRisqueSel = r;
   document.querySelectorAll('#view-maj-kyc .prio-row .prio-btn').forEach(btn => btn.classList.toggle('sel', btn.textContent.trim() === r));
   refreshPiecesChecklist('view-maj-kyc', 'majkyc-pieces-checklist', majKycRisqueSel, dejaCochees, dejaNA);
+  updateEcheanceHint('view-maj-kyc', true);
 }
 
 async function submitMajKYC() {
@@ -1457,7 +1809,7 @@ async function submitMajKYC() {
   if (!lien || !dateExp) { showToast('Le lien KYC et la date d\'expiration sont obligatoires.', 'error'); return; }
   if (!validateExternalLink(lien, 'Lien KYC')) return;
   if (piecesManquantes(majKycRisqueSel, piecesCochees, piecesNA).length && !commentaireVal) {
-    showToast('Dossier incomplet : un commentaire expliquant les pièces manquantes est obligatoire.', 'error');
+    showToast('Dossier incomplet : une note expliquant les pièces manquantes est obligatoire.', 'error');
     return;
   }
 
@@ -1503,8 +1855,8 @@ async function submitMajKYC() {
       resumeDossier(majKycRisqueSel, lien, dateExp, piecesCochees, piecesNA)
       + (commentaireVal && commentaireVal !== fresh.commentaire ? `\nCommentaire : ${commentaireVal}` : ''));
 
-    await graphPatch(`/sites/${spSiteId}/lists/${spListBrokersId}/items/${selectedBroker.spId}/fields`, fields);
-    envoyerNotification(CPL_MAIL, `[CounterFlow] KYC à valider : ${fresh.nom}`, [
+    await patchBroker(fresh, fields);
+    notifier(CPL_MAIL, `[CounterFlow] KYC à valider : ${fresh.nom}`, [
       `<strong>${esc(currentUser.name)}</strong> a ${resoumission ? 'corrigé et resoumis' : 'soumis'} une mise à jour du KYC de <strong>${esc(fresh.nom)}</strong>.`,
       esc(resumeDossier(majKycRisqueSel, '', dateExp, piecesCochees, piecesNA)) + '.'
     ], fresh);
@@ -1526,7 +1878,7 @@ async function submitMajKYC() {
 // Partagé entre le bouton "Valider" du workflow (qui n'apparaît que si une
 // demande est en attente, donc les *_Pending sont toujours renseignés) et le
 // contrôle de statut manuel (qui peut viser "Validé" même sans demande en
-// attente — voir ecrireStatutManuel()), d'où le nom générique.
+// attente), d'où le nom générique.
 function appliquerDossierPendingAuxChampsPrincipaux(fields, b) {
   if (hasColumn('KYC')) fields.KYC = b.kycPending || '';
   if (hasColumn('DateExpirationKYC')) fields.DateExpirationKYC = b.dateExpirationPending || null;
@@ -1589,8 +1941,8 @@ async function validerKYCPending() {
     addHistorique(fields, fresh, jamaisValidee ? 'Création validée' : 'Mise à jour du KYC validée',
       hasPendingProposal(fresh) ? resumeDossier(fresh.niveauRisquePending || fresh.niveauRisque, fresh.kycPending, fresh.dateExpirationPending, fresh.piecesDossierPending, fresh.piecesNAPending) : '');
 
-    await graphPatch(`/sites/${spSiteId}/lists/${spListBrokersId}/items/${b.spId}/fields`, fields);
-    envoyerNotification(demandeurANotifier(fresh), `[CounterFlow] KYC validé : ${fresh.nom}`, [
+    await patchBroker(fresh, fields);
+    notifier(demandeurANotifier(fresh), `[CounterFlow] KYC validé : ${fresh.nom}`, [
       `Votre ${jamaisValidee ? 'demande de création' : 'mise à jour du KYC'} pour <strong>${esc(fresh.nom)}</strong> a été validée par ${esc(currentUser.name)}.`
     ], fresh);
     showToast(`KYC de ${esc(b.nom)} validé.`, 'success');
@@ -1602,33 +1954,54 @@ async function validerKYCPending() {
   }
 }
 
-// Rejeter ou demander un complément : ne touche PAS au dossier officiel et conserve la
-// proposition (*_Pending) pour qu'elle soit corrigée puis resoumise. Message obligatoire.
-// kind : 'rejet' ou 'complement'. Un message est obligatoire dans les deux cas.
+// Décisions sur une demande en cours. Aucune ne touche au dossier officiel.
+//   complement (compliance, demande en attente) : renvoyée au demandeur, proposition conservée.
+//   refus (compliance) : création refusée = contrepartie archivée avec le motif ; mise à jour
+//     refusée = proposition abandonnée, le dossier officiel reste tel quel.
+//   retrait (auteur de la demande) : mêmes effets que le refus, à l'initiative du demandeur.
+// Un message est obligatoire dans tous les cas ; il est conservé dans les échanges.
 const DECISIONS = {
-  rejet: {
-    titre: 'Rejeter la demande',
-    texte: 'Le dossier proposé ne sera pas repris dans le dossier officiel. Il reste consultable et le demandeur pourra le corriger puis le resoumettre. Précisez le motif du rejet.',
-    placeholder: 'Motif du rejet...', bouton: 'Confirmer le rejet', couleur: '#DC2626',
-    statut: 'Rejeté', histo: 'Demande rejetée', mail: 'rejetée', toast: 'rejetée'
-  },
   complement: {
-    titre: 'Demander un complément',
-    texte: 'La demande est renvoyée au demandeur, qui pourra la compléter sans tout ressaisir. Précisez ce qui manque.',
-    placeholder: 'Pièces ou informations attendues...', bouton: 'Envoyer la demande de complément', couleur: '#A16207',
-    statut: STATUT_COMPLEMENT, histo: 'Complément demandé', mail: 'renvoyée pour complément', toast: 'renvoyée pour complément'
+    cpl: true,
+    titre: () => 'Demander un complément',
+    texte: () => 'La demande est renvoyée au demandeur, qui pourra la compléter sans tout ressaisir. Précisez ce qui manque.',
+    placeholder: 'Pièces ou informations attendues...', bouton: 'Envoyer la demande de complément', couleur: '#A16207'
+  },
+  refus: {
+    cpl: true,
+    titre: j => j ? 'Refuser la création' : 'Refuser la demande',
+    texte: j => j
+      ? "La contrepartie ne sera pas ajoutée : elle est archivée avec le motif et son historique est conservé (réactivable). Précisez le motif."
+      : "Le dossier proposé est abandonné, le dossier officiel ne change pas. Le demandeur est prévenu avec le motif.",
+    placeholder: 'Motif du refus...', bouton: 'Confirmer le refus', couleur: '#DC2626'
+  },
+  retrait: {
+    cpl: false,
+    titre: j => j ? 'Retirer ma proposition' : 'Retirer ma demande',
+    texte: j => j
+      ? "La contrepartie proposée est archivée (la compliance peut la réactiver). Indiquez la raison du retrait."
+      : "Votre demande est retirée, le dossier officiel ne change pas. Indiquez la raison du retrait.",
+    placeholder: 'Raison du retrait...', bouton: 'Confirmer le retrait', couleur: '#475569'
   }
 };
 
-function openDecisionModal(kind) {
-  if (!selectedBroker || !isCPL || !DECISIONS[kind]) return;
+function peutDecider(kind, b) {
   const d = DECISIONS[kind];
+  if (!d || !b) return false;
+  return d.cpl ? isCPL : (isCPL || estAuteurDeLaDemande(b));
+}
+
+function openDecisionModal(kind) {
+  const b = selectedBroker;
+  if (!peutDecider(kind, b)) return;
+  const d = DECISIONS[kind];
+  const j = estJamaisValidee(b);
   document.getElementById('modal-slot').innerHTML = `
     <div class="cf-modal-overlay" onclick="if(event.target===this)closeModal()">
       <div class="cf-modal">
-        <h3 style="font-size:16px;font-weight:700;color:var(--navy);margin-bottom:6px">${d.titre} : ${esc(selectedBroker.nom)}</h3>
-        <p style="font-size:12.5px;color:var(--text-secondary);margin-bottom:14px">${d.texte}</p>
-        <textarea id="decision-textarea" class="form-input form-textarea" style="width:100%;min-height:100px" placeholder="${d.placeholder}"></textarea>
+        <h3 style="font-size:16px;font-weight:700;color:var(--navy);margin-bottom:6px">${d.titre(j)} : ${esc(b.nom)}</h3>
+        <p style="font-size:12.5px;color:var(--text-secondary);margin-bottom:14px">${d.texte(j)}</p>
+        <textarea id="decision-textarea" class="form-input form-textarea" maxlength="1500" style="width:100%;min-height:100px" placeholder="${d.placeholder}"></textarea>
         <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px">
           <button class="btn-secondary" onclick="closeModal()">Annuler</button>
           <button class="btn-primary" style="background:${d.couleur};border-color:${d.couleur}" onclick="confirmDecision('${kind}')">${d.bouton}</button>
@@ -1638,152 +2011,90 @@ function openDecisionModal(kind) {
   document.getElementById('decision-textarea').focus();
 }
 
-function openRejectModal() { openDecisionModal('rejet'); }
-
 async function confirmDecision(kind) {
   const b = selectedBroker;
-  const d = DECISIONS[kind];
-  if (!b || !isCPL || !d) return;
+  if (!peutDecider(kind, b)) return;
   const message = document.getElementById('decision-textarea').value.trim();
   if (!message) { showToast('Le message est obligatoire.', 'error'); return; }
 
   try {
     const fresh = await fetchBroker(b.spId);
+    const dem = computeDemande(fresh);
+    if (dem === 'aucune') throw new Error("aucune demande n'est en cours sur cette contrepartie, rechargez la fiche");
+    if (kind === 'complement' && dem !== 'en attente') throw new Error("la demande n'est plus en attente de validation, rechargez la fiche");
+    if (kind === 'retrait' && !isCPL && !estAuteurDeLaDemande(fresh)) throw new Error("seul l'auteur de la demande peut la retirer");
+    const jamais = estJamaisValidee(fresh);
     const fields = {};
-    if (hasColumn('StatutValidationKYC')) fields.StatutValidationKYC = d.statut;
-    if (hasColumn('MotifRejet')) fields.MotifRejet = message;
-    if (hasColumn('ValideParEmail')) fields.ValideParEmail = currentUser.email;
-    if (hasColumn('DateValidation')) fields.DateValidation = new Date().toISOString();
-    // La proposition (*_Pending) est conservée pour être corrigée. Ancien circuit de
-    // création (proposition écrite dans le dossier officiel) : elle est déplacée dans les
-    // *_Pending et le dossier officiel est vidé, pour qu'aucune donnée non validée ne
-    // puisse passer pour un dossier officiel.
-    if (estJamaisValidee(fresh) && !hasPendingProposal(fresh) && hasColumn('KYC_Pending')) {
-      fields.KYC_Pending = fresh.kycLink || '';
-      if (hasColumn('DateExpirationKYC_Pending')) fields.DateExpirationKYC_Pending = fresh.dateExpiration || null;
-      if (hasColumn('PiecesDossier_Pending')) {
-        fields['PiecesDossier_Pending@odata.type'] = 'Collection(Edm.String)';
-        fields.PiecesDossier_Pending = fresh.piecesDossier || [];
-      }
-      if (naDisponible()) {
-        fields['PiecesNonApplicables_Pending@odata.type'] = 'Collection(Edm.String)';
-        fields.PiecesNonApplicables_Pending = fresh.piecesNA || [];
-        fields['PiecesNonApplicables@odata.type'] = 'Collection(Edm.String)';
-        fields.PiecesNonApplicables = [];
-      }
-      if (hasColumn('NiveauRisque_Pending')) fields.NiveauRisque_Pending = fresh.niveauRisque || '';
-      if (hasColumn('KYC')) fields.KYC = '';
-      if (hasColumn('DateExpirationKYC')) fields.DateExpirationKYC = null;
-      if (hasColumn('PiecesDossier')) {
-        fields['PiecesDossier@odata.type'] = 'Collection(Edm.String)';
-        fields.PiecesDossier = [];
-      }
-    }
-    addHistorique(fields, fresh, d.histo, message);
+    let histo;
 
-    await graphPatch(`/sites/${spSiteId}/lists/${spListBrokersId}/items/${b.spId}/fields`, fields);
-    closeModal();
-    envoyerNotification(demandeurANotifier(fresh), `[CounterFlow] Demande ${d.mail} : ${fresh.nom}`, [
-      `Votre demande concernant <strong>${esc(fresh.nom)}</strong> a été ${d.mail} par ${esc(currentUser.name)}.`,
-      `<strong>${kind === 'rejet' ? 'Motif' : 'Complément attendu'} :</strong> ${esc(message)}`,
-      'Votre proposition est conservée : ouvrez la fiche et utilisez « Corriger et resoumettre ».'
-    ], fresh);
-    showToast(`Demande ${d.toast} : ${esc(b.nom)}.`, 'success');
-    await loadBrokers();
-    openDetail(b.spId);
-  } catch(e) {
-    console.error(e);
-    showToast(`Erreur : ${esc(e.message)}`, 'error');
-  }
-}
-
-// ═══════════════════════════════════════════════════════════
-// STATUT DE VALIDATION KYC — contrôle manuel (compliance uniquement)
-// ═══════════════════════════════════════════════════════════
-// Permet à la compliance de fixer StatutValidationKYC indépendamment de
-// l'existence d'une demande en attente (ex. réinitialiser un rejet traité,
-// rouvrir une demande close par erreur, valider un dossier sans être passé par
-// le workflow "Mettre à jour le KYC"). Double vérification isCPL : le bloc n'est
-// jamais rendu dans le DOM si isCPL est faux (voir statutManuelHtml(), appelée
-// uniquement depuis openDetail() sous condition), ET chacune des fonctions
-// d'écriture ci-dessous revérifie isCPL avant tout appel Graph — un appel direct
-// depuis la console (ex. ecrireStatutManuel('Validé')) ne peut donc rien écrire
-// si l'utilisateur n'est pas compliance.
-function statutManuelHtml(b) {
-  const current = b.statutValidationKYC || 'Aucune demande';
-  return `
-    <div style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--border);display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-      <span style="font-size:10px;font-weight:700;color:var(--text-muted);letter-spacing:.06em;text-transform:uppercase">Statut (compliance)</span>
-      <select id="statut-manuel-select" class="form-input" style="width:auto;flex:0 0 auto;padding:5px 8px;font-size:12.5px">
-        ${STATUTS_VALIDATION_KYC.map(s => `<option value="${esc(s)}" ${s===current?'selected':''}>${esc(s)}</option>`).join('')}
-      </select>
-      <button class="btn-secondary" style="padding:5px 12px;font-size:12.5px" onclick="applyStatutManuel()">Appliquer</button>
-    </div>`;
-}
-
-// Lit la valeur choisie dans le menu, demande confirmation (recap de l'action)
-// avant tout écriture Graph, puis délègue à ecrireStatutManuel(). "Rejeté" passe
-// par une modal dédiée pour la saisie du motif obligatoire plutôt que par
-// confirm() : la saisie + le clic "Confirmer" y tiennent déjà lieu de confirmation.
-function applyStatutManuel() {
-  if (!isCPL) { showToast('Action réservée à la compliance.', 'error'); return; }
-  const b = selectedBroker;
-  const select = document.getElementById('statut-manuel-select');
-  if (!b || !select) return;
-  const nouveauStatut = select.value;
-
-  if (nouveauStatut === 'Rejeté') { openDecisionModal('rejet'); return; }
-  if (nouveauStatut === STATUT_COMPLEMENT) { openDecisionModal('complement'); return; }
-  if (nouveauStatut === 'Validé' && estAuteurDeLaDemande(b) && b.statutValidationKYC === 'En attente de validation') {
-    showToast('Vous êtes l\'auteur de cette demande : elle doit être validée par un autre membre de la compliance.', 'error');
-    return;
-  }
-
-  const hasPending = hasPendingProposal(b);
-  const messages = {
-    'Aucune demande': `Réinitialiser le statut de ${b.nom} à "Aucune demande" ?\n\nLe motif de rejet et le dossier proposé (le cas échéant) seront effacés. Le dossier officiel (KYC, date d'expiration, pièces) n'est pas modifié.`,
-    'En attente de validation': `Repasser ${b.nom} en "En attente de validation" ?\n\nAucune autre donnée n'est modifiée.`,
-    'Validé': hasPending
-      ? `Valider le statut de ${b.nom} ?\n\nLe dossier proposé en attente (KYC, date d'expiration, pièces) sera repris dans le dossier officiel.`
-      : `Marquer ${b.nom} comme "Validé" ?\n\nAucun dossier proposé n'est en attente : seul le statut sera modifié.`
-  };
-  if (!confirm(messages[nouveauStatut])) return;
-
-  ecrireStatutManuel(nouveauStatut);
-}
-
-// Écriture Graph effective. isCPL est revérifié ici, mais ce contrôle reste côté
-// navigateur : il évite les erreurs de manipulation, pas un contournement volontaire.
-async function ecrireStatutManuel(nouveauStatut) {
-  if (!isCPL) { showToast('Action réservée à la compliance.', 'error'); return; }
-  const b = selectedBroker;
-  if (!b || !['Aucune demande', 'En attente de validation', 'Validé'].includes(nouveauStatut)) return;
-
-  try {
-    const fresh = await fetchBroker(b.spId);
-    if (nouveauStatut === 'Validé' && estAuteurDeLaDemande(fresh) && fresh.statutValidationKYC === 'En attente de validation') {
-      throw new Error('vous êtes l\'auteur de cette demande, elle doit être validée par un autre membre de la compliance');
-    }
-    const fields = {};
-    if (hasColumn('StatutValidationKYC')) fields.StatutValidationKYC = nouveauStatut;
-
-    if (nouveauStatut === 'Validé') {
-      if (hasPendingProposal(fresh)) appliquerDossierPendingAuxChampsPrincipaux(fields, fresh);
+    if (kind === 'complement') {
+      if (hasColumn('StatutValidationKYC')) fields.StatutValidationKYC = STATUT_COMPLEMENT;
+      if (hasColumn('MotifRejet')) fields.MotifRejet = message;
       if (hasColumn('ValideParEmail')) fields.ValideParEmail = currentUser.email;
       if (hasColumn('DateValidation')) fields.DateValidation = new Date().toISOString();
+      // Ancien circuit de création (proposition écrite dans le dossier officiel) : elle est
+      // déplacée dans les *_Pending et le dossier officiel est vidé.
+      if (jamais && !hasPendingProposal(fresh) && hasColumn('KYC_Pending')) {
+        fields.KYC_Pending = fresh.kycLink || '';
+        if (hasColumn('DateExpirationKYC_Pending')) fields.DateExpirationKYC_Pending = fresh.dateExpiration || null;
+        if (hasColumn('PiecesDossier_Pending')) {
+          fields['PiecesDossier_Pending@odata.type'] = 'Collection(Edm.String)';
+          fields.PiecesDossier_Pending = fresh.piecesDossier || [];
+        }
+        if (naDisponible()) {
+          fields['PiecesNonApplicables_Pending@odata.type'] = 'Collection(Edm.String)';
+          fields.PiecesNonApplicables_Pending = fresh.piecesNA || [];
+          fields['PiecesNonApplicables@odata.type'] = 'Collection(Edm.String)';
+          fields.PiecesNonApplicables = [];
+        }
+        if (hasColumn('NiveauRisque_Pending')) fields.NiveauRisque_Pending = fresh.niveauRisque || '';
+        if (hasColumn('KYC')) fields.KYC = '';
+        if (hasColumn('DateExpirationKYC')) fields.DateExpirationKYC = null;
+        if (hasColumn('PiecesDossier')) {
+          fields['PiecesDossier@odata.type'] = 'Collection(Edm.String)';
+          fields.PiecesDossier = [];
+        }
+      }
+      histo = 'Complément demandé';
+    } else if (jamais) {
+      // Création refusée ou retirée : la contrepartie est archivée, la proposition reste lisible.
+      if (hasColumn('Archive')) fields.Archive = true;
+      if (hasColumn('StatutValidationKYC')) fields.StatutValidationKYC = 'Rejeté';
+      if (hasColumn('MotifRejet')) fields.MotifRejet = message;
+      if (kind === 'refus') {
+        if (hasColumn('ValideParEmail')) fields.ValideParEmail = currentUser.email;
+        if (hasColumn('DateValidation')) fields.DateValidation = new Date().toISOString();
+      }
+      histo = kind === 'refus' ? 'Création refusée' : 'Demande retirée';
+    } else {
+      // Mise à jour refusée ou retirée : la proposition est abandonnée.
+      if (hasColumn('StatutValidationKYC')) fields.StatutValidationKYC = 'Aucune demande';
       if (hasColumn('MotifRejet')) fields.MotifRejet = '';
       viderChampsPending(fields);
-    } else if (nouveauStatut === 'Aucune demande') {
-      if (hasColumn('MotifRejet')) fields.MotifRejet = '';
-      viderChampsPending(fields);
+      histo = kind === 'refus' ? 'Demande refusée' : 'Demande retirée';
     }
-    // 'En attente de validation' : uniquement le statut, aucun autre champ touché.
-    addHistorique(fields, fresh, `Statut changé manuellement : ${nouveauStatut}`,
-      fresh.statutValidationKYC ? `Statut précédent : ${fresh.statutValidationKYC}` : '');
+    addHistorique(fields, fresh, histo, message);
 
-    await graphPatch(`/sites/${spSiteId}/lists/${spListBrokersId}/items/${b.spId}/fields`, fields);
+    await patchBroker(fresh, fields);
     closeModal();
-    showToast(`Statut de ${esc(b.nom)} changé manuellement en "${nouveauStatut}".`, 'success');
+    if (kind === 'retrait') {
+      if (dem === 'en attente' && !isCPL) {
+        notifier(CPL_MAIL, `[CounterFlow] Demande retirée : ${fresh.nom}`, [
+          `<strong>${esc(currentUser.name)}</strong> a retiré sa demande concernant <strong>${esc(fresh.nom)}</strong>.`,
+          `<strong>Raison :</strong> ${esc(message)}`
+        ], fresh);
+      }
+    } else {
+      const lignes = kind === 'complement'
+        ? [`Votre demande concernant <strong>${esc(fresh.nom)}</strong> a été renvoyée pour complément par ${esc(currentUser.name)}.`,
+           `<strong>Complément attendu :</strong> ${esc(message)}`,
+           'Votre proposition est conservée : ouvrez la fiche et utilisez « Compléter et resoumettre », ou répondez dans les échanges.']
+        : [`Votre ${jamais ? 'proposition de nouvelle contrepartie' : 'demande de mise à jour du KYC'} concernant <strong>${esc(fresh.nom)}</strong> a été refusée par ${esc(currentUser.name)}.`,
+           `<strong>Motif :</strong> ${esc(message)}`,
+           jamais ? "La contrepartie n'a pas été ajoutée." : "Le dossier officiel n'a pas changé."];
+      notifier(demandeurANotifier(fresh), `[CounterFlow] ${kind === 'complement' ? 'Complément demandé' : 'Demande refusée'} : ${fresh.nom}`, lignes, fresh);
+    }
+    showToast(`${histo} : ${esc(b.nom)}.`, 'success');
     await loadBrokers();
     openDetail(b.spId);
   } catch(e) {
@@ -1810,7 +2121,7 @@ async function validerDossierExistant() {
     if (hasColumn('MotifRejet')) fields.MotifRejet = '';
     addHistorique(fields, fresh, 'Dossier existant validé',
       resumeDossier(fresh.niveauRisque, fresh.kycLink, fresh.dateExpiration, fresh.piecesDossier, fresh.piecesNA));
-    await graphPatch(`/sites/${spSiteId}/lists/${spListBrokersId}/items/${b.spId}/fields`, fields);
+    await patchBroker(fresh, fields);
     showToast(`Dossier de ${esc(b.nom)} validé.`, 'success');
     await loadBrokers();
     openDetail(b.spId);
@@ -1834,7 +2145,7 @@ async function toggleArchive() {
     const fresh = await fetchBroker(b.spId);
     const fields = { Archive: archiver };
     addHistorique(fields, fresh, archiver ? 'Contrepartie archivée' : 'Contrepartie réactivée');
-    await graphPatch(`/sites/${spSiteId}/lists/${spListBrokersId}/items/${b.spId}/fields`, fields);
+    await patchBroker(fresh, fields);
     showToast(`${esc(b.nom)} ${archiver ? 'archivée' : 'réactivée'}.`, 'success');
     await loadBrokers();
     openDetail(b.spId);
@@ -1886,12 +2197,13 @@ function goNouvelle() {
             <input type="text" id="cf-classe-autre" class="form-input" placeholder="Précisez la classe d'actif..." style="display:none;margin-top:8px">
           </div>
           <div class="form-group full-width">
-            <label class="form-label">Lien du dossier KYC (SharePoint)</label>
+            <label class="form-label">Lien du dossier KYC (SharePoint) *</label>
             <input type="url" id="cf-kyc-lien" class="form-input" autocomplete="off" placeholder="https://eiffelinvestmentgroup.sharepoint.com/...">
           </div>
           <div class="form-group">
-            <label class="form-label">Date d'expiration du KYC</label>
-            <input type="date" id="cf-date-exp" class="form-input">
+            <label class="form-label">Date d'expiration du KYC *</label>
+            <input type="date" id="cf-date-exp" class="form-input" oninput="updateEcheanceHint('view-nouvelle')">
+            <div id="nouvelle-echeance-hint" class="echeance-hint"></div>
           </div>
           ${piecesDossierFormSection('view-nouvelle', 'nouvelle-pieces-checklist', nouvelleRisqueSel, [])}
           ${commentaireFormSection('view-nouvelle', 'cf-commentaire', '')}
@@ -1916,6 +2228,7 @@ function setNouvelleRisque(r, btn) {
   document.querySelectorAll('#view-nouvelle .prio-row .prio-btn').forEach(b => b.classList.remove('sel'));
   btn.classList.add('sel');
   refreshPiecesChecklist('view-nouvelle', 'nouvelle-pieces-checklist', nouvelleRisqueSel, dejaCochees, dejaNA);
+  updateEcheanceHint('view-nouvelle', true);
 }
 
 function toggleClasseAutre() {
@@ -1942,10 +2255,14 @@ async function submitNouvelle() {
     showToast('Le niveau de risque est obligatoire.', 'error');
     return;
   }
+  if (!kycLien || !dateExp) {
+    showToast('Le lien du dossier KYC et la date d\'expiration sont obligatoires.', 'error');
+    return;
+  }
   // Dossier incomplet pour le niveau de risque choisi : le commentaire devient
   // obligatoire (contexte des pièces manquantes).
   if (piecesManquantes(nouvelleRisqueSel, piecesCochees, piecesNA).length && !commentaireVal) {
-    showToast('Dossier incomplet : un commentaire expliquant les pièces manquantes est obligatoire.', 'error');
+    showToast('Dossier incomplet : une note expliquant les pièces manquantes est obligatoire.', 'error');
     return;
   }
   // Le Title "__CONFIG__" est réservé à l'élément de configuration interne :
@@ -2011,7 +2328,7 @@ async function submitNouvelle() {
 
     const created = await graphPost(`/sites/${spSiteId}/lists/${spListBrokersId}/items`, { fields });
     if (created && created.id) {
-      envoyerNotification(CPL_MAIL, `[CounterFlow] Nouvelle contrepartie à valider : ${nom}`, [
+      notifier(CPL_MAIL, `[CounterFlow] Nouvelle contrepartie à valider : ${nom}`, [
         `<strong>${esc(currentUser.name)}</strong> a proposé une nouvelle contrepartie : <strong>${esc(nom)}</strong> (${esc(equipes.join(', '))}).`,
         esc(resumeDossier(nouvelleRisqueSel, '', dateExp, piecesCochees, piecesNA)) + '.'
       ], { spId: created.id });

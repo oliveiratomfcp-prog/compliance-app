@@ -116,18 +116,35 @@ s'affiche dans la colonne Équipe du tableau.
 ## CounterFlow : circuit de validation KYC
 
 - **Proposer** : tout collaborateur peut créer une contrepartie ou demander la mise à jour de son
-  KYC (niveau de risque, lien, date d'expiration, pièces). La proposition est stockée dans les
-  colonnes `*_Pending` ; le dossier officiel n'est modifié qu'à la validation. Une seule demande
-  à la fois par contrepartie ; les noms en double sont refusés à la création.
-- **Décider** (profils Compliance) : Valider, Demander un complément ou Rejeter (message
-  obligatoire). L'auteur d'une demande ne peut pas la valider lui-même. Après un complément ou un
-  rejet, la proposition est conservée et le demandeur la corrige via « Corriger et resoumettre ».
+  KYC (niveau de risque, lien, date d'expiration, pièces : tous obligatoires). La proposition est
+  stockée dans les colonnes `*_Pending` ; le dossier officiel n'est modifié qu'à la validation. Une
+  seule demande à la fois par contrepartie ; les noms en double sont refusés à la création.
+- **Échéance de référence** : la date d'expiration est proposée selon le niveau de risque
+  (`DUREE_KYC_ANS` dans `counterflow.html` : Faible 5 ans, Moyen 3 ans, Élevé 1 an, règle de la
+  Compliance). Une date plus lointaine est signalée au demandeur et au validateur.
+- **Décider** (profils Compliance) : Valider, Demander un complément ou Refuser (message
+  obligatoire). L'auteur d'une demande ne peut pas la valider lui-même. Refuser une création
+  archive la contrepartie avec le motif ; refuser une mise à jour abandonne la proposition sans
+  toucher au dossier officiel. L'auteur peut retirer sa demande. Le menu de statut manuel n'existe
+  plus. Le bloc de validation affiche les changements proposés, l'écart à l'échéance de référence
+  et les pièces manquantes.
+- **Autorisation** : « Autorisée » (dossier validé, KYC non expiré), « Autorisée, à renouveler »
+  (expiration sous 60 jours) ou « Non autorisée » (jamais validé ou expiré).
+- **Prochaine action** : chaque contrepartie indique qui doit agir (équipe KYC ou Compliance) et
+  pour faire quoi ; le bandeau « Mes actions » regroupe ce qui concerne l'utilisateur (demandes
+  qu'il a soumises, KYC qu'il a renouvelés, demandes à valider pour la Compliance avec leur âge).
+- **Échanges** : fil de messages sur la fiche, enregistré dans `HistoriqueKYC` avec les décisions.
+  Un message de la Compliance prévient le demandeur de la demande en cours ; un message d'un
+  collaborateur prévient `cpl@eiffel-ig.com`. Le champ commentaire devient la « Note permanente ».
 - **Notifications** : email à `cpl@eiffel-ig.com` à chaque soumission, email au demandeur à chaque
-  décision (envoyés depuis la boîte de l'utilisateur, non bloquants).
-- **Statuts** : deux informations distinctes, la validité du dossier officiel (à jour, bientôt
-  expiré, expiré, non validé) et l'état de la demande (en attente, complément demandé, rejetée).
-  Les relances portent sur la validité, demande en cours ou non ; les contreparties archivées et
-  les créations jamais validées en sont exclues.
+  décision (envoyés depuis la boîte de l'utilisateur, non bloquants ; l'utilisateur est prévenu si
+  l'envoi échoue).
+- **Écritures simultanées** : chaque écriture envoie l'en-tête `If-Match` ; si la fiche a changé
+  depuis sa relecture, l'écriture est refusée et l'utilisateur est invité à actualiser.
+- **Liste** : recherche conservée lors des changements de filtre, rafraîchissement automatique
+  toutes les 2 minutes (vue liste, onglet visible, sans saisie en cours). Les relances portent sur
+  l'échéance du dossier officiel ; les contreparties archivées et les créations jamais validées en
+  sont exclues.
 - **Historique** : chaque action est ajoutée à la colonne `HistoriqueKYC` (JSON, ajout seul) et
   affichée sur la fiche.
 - **Colonnes de la liste Brokers ajoutées pour ce circuit** (détectées au chargement ; tant
@@ -143,7 +160,7 @@ s'affiche dans la colonne Équipe du tableau.
 | `PiecesNonApplicables_Pending` | Choix multiples, mêmes valeurs que `PiecesDossier` | Pièces non applicables proposées, soumises à validation |
 
 - **Pièces non applicables** : chaque pièce peut être cochée « fournie » ou « N/A ». Un dossier est
-  complet quand chaque pièce requise est fournie ou non applicable ; le commentaire n'est obligatoire
+  complet quand chaque pièce requise est fournie ou non applicable ; la note n'est obligatoire
   que s'il reste des pièces manquantes. Le tableau n'affiche plus de compteur de pièces ; la fiche
   indique « Complet » ou le nombre de pièces manquantes. Sans les deux colonnes, la case « N/A »
   n'apparaît pas.
