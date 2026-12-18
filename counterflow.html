@@ -250,8 +250,8 @@ const GRAPH_SCOPES_MAIL  = ['Mail.Send'];
 // représente pas une contrepartie et doit être exclu de tout affichage/calcul.
 const CONFIG_TITLE = '__CONFIG__';
 
-const EQUIPES = ['Trade Credit', 'Equity'];
-const TEAM_EMAILS = { 'Trade Credit': 'cdt@eiffel-ig.com', 'Equity': 'eqty_pew@eiffel-ig.com' };
+const EQUIPES = ['Trade Credit', 'Equity', 'CLO'];
+const TEAM_EMAILS = { 'Trade Credit': 'cdt@eiffel-ig.com', 'Equity': 'eqty_pew@eiffel-ig.com', 'CLO': 'CLOTeam@eiffel-ig.com' };
 const NIVEAUX_RISQUE = ['Faible', 'Moyen', 'Élevé'];
 const CLASSES_ACTIF = ['Actions', 'Obligations', 'Autres'];
 const SEUIL_BIENTOT_JOURS = 60;
@@ -2480,6 +2480,7 @@ async function sendRelances() {
   const sent = [];
   const failed = [];
   for (const equipe of equipesAvecRelances) {
+    if (!TEAM_EMAILS[equipe]) { failed.push(equipe + ' (adresse mail manquante)'); continue; }
     try {
       await graphPost('/me/sendMail', {
         message: {
