@@ -6,6 +6,7 @@
 <title>CounterFlow — Compliance Portal</title>
 <link rel="stylesheet" href="style.css" />
 <script src="https://cdn.jsdelivr.net/npm/@azure/msal-browser@2.38.3/lib/msal-browser.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
 <script src="cpl-config.js"></script>
 <style>
 /* ── CounterFlow — styles spécifiques ───────────── */
@@ -1200,6 +1201,12 @@ function renderListe() {
       Envoyer les relances KYC
     </button>` : '';
 
+  const pdfBtn = isCPL ? `
+    <button class="btn-secondary" onclick="genererListePDF()" title="Génère le PDF des contreparties autorisées, à signer via Yousign">
+      ${svgIcon('<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><polyline points="9 15 12 18 15 15"/>')}
+      Générer la liste PDF
+    </button>` : '';
+
   const nbNonAuto = nbAuto('non autorisée');
   const nbAValider = visibles.filter(b => computeDemande(b) === 'en attente').length;
   const lienFiltre = (txt, fn, val) => `<a href="#" onclick="event.preventDefault();${fn}('${val}')" style="color:#475569;font-weight:600">${txt}</a>`;
@@ -1222,6 +1229,7 @@ function renderListe() {
       </div>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
         ${relanceBtn}
+        ${pdfBtn}
         ${signedBtn}${editSignedBtn}
         <button class="btn-primary" onclick="goNouvelle()">
           ${svgIcon('<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>')}
@@ -2463,6 +2471,86 @@ function relanceEmailBody(equipe, list) {
       <p>Merci de mettre à jour les dossiers concernés directement dans CounterFlow.</p>
       <p style="color:#6B7280;font-size:12px">— CounterFlow · Eiffel Investment Group</p>
     </div>`;
+}
+
+// ═══════════════════════════════════════════════════════════
+// LISTE DES CONTREPARTIES AUTORISÉES (PDF à signer via Yousign, Compliance uniquement)
+// ═══════════════════════════════════════════════════════════
+function genererListePDF() {
+  if (!isCPL) return;
+  if (!window.jspdf) { showToast('Bibliothèque PDF non chargée (connexion requise).', 'error'); return; }
+  // Seules les contreparties autorisées (dossier validé et non expiré, archivées exclues)
+  const liste = brokers
+    .filter(b => ['autorisée', 'à renouveler'].includes(autorisation(b)))
+    .sort((a, b) => a.nom.localeCompare(b.nom, 'fr'));
+  if (!liste.length) { showToast('Aucune contrepartie autorisée à lister.', 'info'); return; }
+
+  const avecAutres = liste.some(b => b.classesActif.includes('Autres'));
+  const colonnes = [
+    { titre: 'Crédit',  test: b => b.classesActif.includes('Obligations') ? 'Autorisée' : '-' },
+    { titre: 'Actions', test: b => b.classesActif.includes('Actions') ? 'Autorisée' : '-' }
+  ];
+  if (avecAutres) colonnes.push({ titre: 'Autres', test: b => b.classesActif.includes('Autres') ? 'Autorisée' : '-' });
+
+  const { jsPDF } = window.jspdf;
+  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const NAVY = [31, 56, 100], CLAIR = [221, 235, 247], PAGE_H = 297, MARGE = 20;
+  const largeurTable = 210 - 2 * MARGE;
+  const wNom = 62, wCol = (largeurTable - wNom) / colonnes.length;
+  const ligneH = 5.2;
+
+  const mois = new Date().toLocaleDateString('fr-FR', { month: 'long', year: 'numeric' });
+  const entete = () => {
+    doc.setFont('helvetica', 'bold'); doc.setFontSize(13); doc.setTextColor(0);
+    doc.text('Liste des contreparties autorisées', MARGE, 22);
+    doc.setFontSize(15); doc.setTextColor(...NAVY);
+    doc.text('EIFFEL', 190, 20, { align: 'right' });
+    doc.setFontSize(6); doc.text('INVESTMENT GROUP', 190, 24, { align: 'right' });
+    doc.setFont('helvetica', 'bolditalic'); doc.setFontSize(7); doc.setTextColor(60, 90, 140);
+    doc.text('Last update : ' + mois, MARGE + 2, 38);
+    return 46;
+  };
+  const enteteTable = y => {
+    doc.setFillColor(...NAVY); doc.rect(MARGE, y, largeurTable, 7, 'F');
+    doc.setFont('helvetica', 'bold'); doc.setFontSize(8.5); doc.setTextColor(255);
+    doc.text('Contreparties', MARGE + wNom / 2, y + 4.8, { align: 'center' });
+    colonnes.forEach((c, i) => doc.text(c.titre, MARGE + wNom + wCol * i + wCol / 2, y + 4.8, { align: 'center' }));
+    return y + 7;
+  };
+
+  let y = enteteTable(entete());
+  doc.setFontSize(8);
+  liste.forEach((b, idx) => {
+    if (y + ligneH > PAGE_H - 40) { doc.addPage(); y = enteteTable(entete()); doc.setFontSize(8); }
+    doc.setFillColor(...(idx % 2 ? [255, 255, 255] : [244, 248, 252]));
+    doc.rect(MARGE, y, wNom, ligneH, 'F');
+    colonnes.forEach((c, i) => { doc.setFillColor(...CLAIR); doc.rect(MARGE + wNom + wCol * i, y, wCol, ligneH, 'F'); });
+    doc.setFont('helvetica', 'bold'); doc.setTextColor(0);
+    doc.text(b.nom, MARGE + 2, y + 3.7);
+    doc.setFont('helvetica', 'normal');
+    colonnes.forEach((c, i) => doc.text(c.test(b), MARGE + wNom + wCol * i + wCol / 2, y + 3.7, { align: 'center' }));
+    doc.setDrawColor(150, 170, 200); doc.setLineWidth(0.1); doc.line(MARGE, y + ligneH, MARGE + largeurTable, y + ligneH);
+    y += ligneH;
+  });
+  doc.setDrawColor(...NAVY); doc.setLineWidth(0.3);
+  doc.line(MARGE, y, MARGE + largeurTable, y);
+
+  // Bloc de signature : espace réservé pour les signatures Yousign
+  if (y + 50 > PAGE_H - 15) { doc.addPage(); y = 30; } else { y += 12; }
+  doc.setTextColor(0);
+  const signataires = [
+    { nom: 'Fabrice Dumonteil', fonction: 'Président', x: MARGE },
+    { nom: 'Olivier Villedey', fonction: 'Directeur Général', x: 130 }
+  ];
+  signataires.forEach(s => {
+    doc.setFont('helvetica', 'normal'); doc.setFontSize(8.5);
+    doc.text(s.nom, s.x, y); doc.text(s.fonction, s.x, y + 4);
+    // espace de signature (zone à positionner dans Yousign)
+    doc.setDrawColor(190); doc.setLineWidth(0.2); doc.line(s.x, y + 32, s.x + 55, y + 32);
+  });
+
+  doc.save('Liste_contreparties_autorisees_' + new Date().toISOString().slice(0, 10) + '.pdf');
+  showToast(`PDF généré : ${liste.length} contrepartie${liste.length > 1 ? 's' : ''} autorisée${liste.length > 1 ? 's' : ''}.`, 'success');
 }
 
 async function sendRelances() {
