@@ -846,7 +846,9 @@ function prochaineAction(b) {
   }
   if (d === 'complément demandé') return { qui: 'kyc', ordre: 0, label: 'apporter le complément demandé' };
   if (d === 'rejetée' && hasPendingProposal(b)) return { qui: 'kyc', ordre: 1, label: 'corriger et resoumettre la demande' };
-  if (!dossierOfficielValide(b)) return estJamaisValidee(b) ? null : { qui: 'cpl', ordre: 1, label: 'valider le dossier actuel' };
+  // Dossier jamais validé et sans demande en cours : la compliance n'a rien à valider tant
+  // que l'équipe n'a pas soumis le dossier. L'action revient donc à l'équipe KYC.
+  if (!dossierOfficielValide(b)) return estJamaisValidee(b) ? null : { qui: 'kyc', ordre: 1, label: 'soumettre le dossier à la validation Compliance' };
   const e = computeEcheance(b);
   const days = daysToExpiration(b);
   if (e === 'expiré') return { qui: 'kyc', ordre: 1, label: days === null ? "renseigner la date d'expiration du KYC" : 'renouveler le KYC (expiré)' };
